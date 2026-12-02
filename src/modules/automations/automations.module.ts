@@ -23,7 +23,9 @@ import { SetAutomationRuleEnabled } from './application/use-cases/commands/rules
 import { ListAutomationRules } from './application/use-cases/queries/rules/list-automation-rules/list-automation-rules.use-case.js';
 import { ListAutomationRunCandidates } from './application/use-cases/queries/runs/list-automation-run-candidates/list-automation-run-candidates.use-case.js';
 import { AutomationActionHttpAdapter } from './infrastructure/adapters/actions/automation-action-http.adapter.js';
+import { BillingAutomationRunsQuota } from './infrastructure/adapters/billing-service/billing-automation-runs-quota.adapter.js';
 import { AutomationCursorAuthentication } from './infrastructure/adapters/cursors/automation-cursor-authentication.adapter.js';
+import { AutomationRunSkipsTelemetry } from './infrastructure/adapters/telemetry/automation-run-skips-telemetry.adapter.js';
 import { PgBossAutomationTriggerJobs } from './infrastructure/jobs/pg-boss/runs/pg-boss-automation-trigger-jobs.adapter.js';
 import { AutomationExecutedOutbox } from './infrastructure/messaging/outbox/runs/automation-executed-outbox.adapter.js';
 import { DrizzleAutomationRulesReader } from './infrastructure/persistence/drizzle/repositories/rules/drizzle-automation-rules.repository.js';
@@ -169,6 +171,20 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
                 allowedUnavailableProblemCodes: ['upstream.unavailable'],
               }),
         );
+        const billingUrl = config.BILLING_SERVICE_URL;
+        const enforcement =
+          config.AUTOMATION_RUNS_QUOTA_ENFORCED && billingUrl !== undefined
+            ? {
+                quota: new BillingAutomationRunsQuota(
+                  new InternalHttpClient({
+                    service: 'billing-service',
+                    baseUrl: billingUrl,
+                    signer,
+                  }),
+                ),
+                skips: new AutomationRunSkipsTelemetry(),
+              }
+            : null;
         const outbox = new AutomationExecutedOutbox(outboxWriter);
         const work = new DrizzleAutomationRunsUnitOfWork(runner, vocabulary, (scope, run) =>
           outbox.append(scope, run),
@@ -176,7 +192,7 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
         const dispatch = new DispatchAutomationTaskTrigger(
           new DrizzleAutomationRulesReader(runner, vocabulary),
           jobs,
-          new ExecuteAutomationRule(work, actions, availableActions),
+          new ExecuteAutomationRule(work, actions, availableActions, undefined, enforcement),
           availableActions,
           config.AUTOMATION_TASK_TRIGGERS_ENABLED,
         );

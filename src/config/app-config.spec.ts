@@ -35,6 +35,7 @@ describe('appConfigSchema', () => {
       INTERNAL_TOKEN_ISSUER: 'automation-service',
       AUTOMATION_TASK_TRIGGERS_ENABLED: false,
       AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED: false,
+      AUTOMATION_RUNS_QUOTA_ENFORCED: false,
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
           {
@@ -68,6 +69,35 @@ describe('appConfigSchema', () => {
       'INTERNAL_TOKEN_PRIVATE_JWK',
       'TASK_SERVICE_URL',
     ]);
+  });
+
+  it('requires the signed Billing transport only when the automation run quota is enforced', () => {
+    const config = appConfigSchema.safeParse({
+      ...complete,
+      AUTOMATION_RUNS_QUOTA_ENFORCED: 'true',
+      BILLING_SERVICE_URL: '',
+    });
+    if (config.success) throw new Error('Expected config validation to fail.');
+    expect(config.error.issues.map((issue) => issue.path[0])).toEqual([
+      'INTERNAL_TOKEN_PRIVATE_JWK',
+      'BILLING_SERVICE_URL',
+    ]);
+    const disabled = loadConfig(appConfigSchema, { ...complete, BILLING_SERVICE_URL: '' });
+    expect(disabled.AUTOMATION_RUNS_QUOTA_ENFORCED).toBe(false);
+    expect(disabled.BILLING_SERVICE_URL).toBeUndefined();
+  });
+
+  it('enforces the automation run quota with the signing key and the Billing URL', () => {
+    const privateJwk = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+    const config = loadConfig(appConfigSchema, {
+      ...complete,
+      AUTOMATION_RUNS_QUOTA_ENFORCED: 'true',
+      INTERNAL_TOKEN_PRIVATE_JWK: JSON.stringify({ ...privateJwk, kid: 'test-automation' }),
+      BILLING_SERVICE_URL: 'http://localhost:3012',
+    });
+
+    expect(config.AUTOMATION_RUNS_QUOTA_ENFORCED).toBe(true);
+    expect(config.BILLING_SERVICE_URL).toBe('http://localhost:3012');
   });
 
   it('keeps comment and notification dispatch disabled with an unset optional URL', () => {

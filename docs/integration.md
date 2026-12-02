@@ -27,6 +27,7 @@ The tables and rules on this page are **target domain behavior**, not proof of a
 - Triggers: task created, or status becomes X. Actions: assign, change priority, notify someone, add a comment.
 - Actions go through task-service and notification-service APIs with the source `automation`; this service never writes their data.
 - The dialog shows the 8 latest runs.
+- One decision per execution (organization, rule, triggering event): once the monthly automation run allowance is used up, as reported by billing-service, an execution is skipped and never runs later. When Billing cannot answer, it runs.
 
 ## Notes
 

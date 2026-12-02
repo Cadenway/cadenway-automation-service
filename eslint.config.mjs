@@ -16,6 +16,7 @@ export default defineConfig(
     '.codex/',
     'src/modules/automations/infrastructure/adapters/task-service/generated/task-service.ts',
     'src/modules/automations/infrastructure/adapters/notification-service/generated/notification-service.ts',
+    'src/modules/automations/infrastructure/adapters/billing-service/generated/billing-service.ts',
   ]),
   eslint.configs.recommended,
   tseslint.configs.strictTypeChecked,

@@ -3,8 +3,9 @@ import type {
   TenantTransactionRunner,
   TransactionScope,
 } from '@cadenway/nest-common/database';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
 
+import type { AutomationRunClaim } from '../../../../../application/models/runs/automation-run-claim.model.js';
 import type { AutomationRun } from '../../../../../application/models/runs/automation-run.model.js';
 import type { AutomationRunsTransaction } from '../../../../../application/ports/outbound/transactions/runs/automation-runs-transaction.port.js';
 import type { AutomationRunsUnitOfWork } from '../../../../../application/ports/outbound/transactions/runs/automation-runs-unit-of-work.port.js';
@@ -13,10 +14,28 @@ import { mapAutomationRule } from '../../mappers/rules/automation-rule.mapper.js
 import { automationRules } from '../../schemas/rules/automation-rules.schema.js';
 import { automationRuns } from '../../schemas/runs/automation-runs.schema.js';
 
-/** Owns execution decisions and the outbox append in a single tenant transaction. */
+/**
+ * Default lease of a claim, in seconds. It outlasts one job attempt, which the queue aborts after
+ * 30 seconds, and stays well inside the queue's retry schedule so a later attempt can take over
+ * the claim of a crashed claimant.
+ */
+const defaultLeaseSeconds = 60;
+
+type AutomationRunRow = typeof automationRuns.$inferSelect;
+
+function toClaim(row: AutomationRunRow | undefined): AutomationRunClaim | null {
+  if (row === undefined) return null;
+  if (row.leaseToken === null) throw new Error('A claimed automation run has no lease.');
+  return { run: row, leaseToken: row.leaseToken };
+}
+
+/** Owns execution claims, outcomes and the outbox append in a single tenant transaction. */
 export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork {
   // #region Constructor
-  /** Uses the shared tenant runner, Task vocabulary and transaction-bound event writer. */
+  /**
+   * Uses the shared tenant runner, Task vocabulary and transaction-bound event writer. Lease times
+   * come from the database clock so replicas agree on expiry.
+   */
   public constructor(
     private readonly runner: TenantTransactionRunner<DatabaseSchema>,
     private readonly vocabulary: AutomationTaskVocabulary,
@@ -24,7 +43,12 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
       scope: TransactionScope<DatabaseSchema>,
       run: AutomationRun,
     ) => Promise<void>,
-  ) {}
+    private readonly leaseSeconds: number = defaultLeaseSeconds,
+  ) {
+    if (!Number.isInteger(leaseSeconds) || leaseSeconds < 1) {
+      throw new RangeError('The automation claim lease must be a positive number of seconds.');
+    }
+  }
   // #endregion
 
   // #region Methods
@@ -37,6 +61,7 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
       if (scope.kind !== 'tenant' || scope.organizationId !== organizationId) {
         throw new Error('Run write organization does not match the tenant transaction.');
       }
+      const leaseExpiry = sql`statement_timestamp() + make_interval(secs => ${this.leaseSeconds})`;
       const findBySource = async (ruleId: string, sourceEventId: string) => {
         const rows = await scope.db
           .select()
@@ -51,6 +76,14 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
           .limit(1);
         return rows[0] ?? null;
       };
+      // Every write of a claimant is fenced by its token on a still pending execution.
+      const heldBy = (claim: AutomationRunClaim): SQL | undefined =>
+        and(
+          eq(automationRuns.organizationId, organizationId),
+          eq(automationRuns.id, claim.run.id),
+          eq(automationRuns.status, 'pending'),
+          eq(automationRuns.leaseToken, claim.leaseToken),
+        );
       const transaction: AutomationRunsTransaction = {
         findBySource,
         lockRule: async (ruleId) => {
@@ -70,7 +103,12 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
         reserve: async (input) => {
           const inserted = await scope.db
             .insert(automationRuns)
-            .values({ organizationId, ...input })
+            .values({
+              organizationId,
+              ...input,
+              leaseToken: sql`gen_random_uuid()`,
+              leaseExpiresAt: leaseExpiry,
+            })
             .onConflictDoNothing({
               target: [
                 automationRuns.organizationId,
@@ -79,16 +117,14 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
               ],
             })
             .returning();
-          const run = inserted[0] ?? (await findBySource(input.ruleId, input.sourceEventId));
-          if (run === null) throw new Error('The reserved automation run could not be read.');
-          return run;
+          return toClaim(inserted[0]);
         },
-        settle: async (runId, disposition) => {
+        claim: async (runId) => {
           const rows = await scope.db
             .update(automationRuns)
             .set({
-              status: disposition,
-              executedAt: disposition === 'applied' ? sql`date_trunc('milliseconds', now())` : null,
+              leaseToken: sql`gen_random_uuid()`,
+              leaseExpiresAt: leaseExpiry,
               updatedAt: sql`now()`,
             })
             .where(
@@ -96,8 +132,65 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
                 eq(automationRuns.organizationId, organizationId),
                 eq(automationRuns.id, runId),
                 eq(automationRuns.status, 'pending'),
+                or(
+                  isNull(automationRuns.leaseExpiresAt),
+                  lte(automationRuns.leaseExpiresAt, sql`statement_timestamp()`),
+                ),
               ),
             )
+            .returning();
+          return toClaim(rows[0]);
+        },
+        decideExecution: async (claim) => {
+          const rows = await scope.db
+            .update(automationRuns)
+            .set({ executionDecided: true, leaseExpiresAt: leaseExpiry, updatedAt: sql`now()` })
+            .where(heldBy(claim))
+            .returning({ id: automationRuns.id });
+          return rows.length === 1;
+        },
+        release: async (claim) => {
+          const rows = await scope.db
+            .update(automationRuns)
+            .set({ leaseToken: null, leaseExpiresAt: null, updatedAt: sql`now()` })
+            .where(heldBy(claim))
+            .returning({ id: automationRuns.id });
+          return rows.length === 1;
+        },
+        skip: async (claim, reason, notAfter) => {
+          const undecided = and(heldBy(claim), eq(automationRuns.executionDecided, false));
+          const rows = await scope.db
+            .update(automationRuns)
+            .set({
+              status: 'skipped',
+              skipReason: reason,
+              leaseToken: null,
+              leaseExpiresAt: null,
+              updatedAt: sql`now()`,
+            })
+            .where(
+              and(undecided, sql`statement_timestamp() < ${notAfter.toISOString()}::timestamptz`),
+            )
+            .returning({ id: automationRuns.id });
+          if (rows.length === 1) return 'skipped';
+          const held = await scope.db
+            .select({ id: automationRuns.id })
+            .from(automationRuns)
+            .where(undecided)
+            .limit(1);
+          return held.length === 1 ? 'period-ended' : 'not-held';
+        },
+        settle: async (claim, disposition) => {
+          const rows = await scope.db
+            .update(automationRuns)
+            .set({
+              status: disposition,
+              executedAt: disposition === 'applied' ? sql`date_trunc('milliseconds', now())` : null,
+              leaseToken: null,
+              leaseExpiresAt: null,
+              updatedAt: sql`now()`,
+            })
+            .where(heldBy(claim))
             .returning({ id: automationRuns.id });
           return rows.length === 1;
         },

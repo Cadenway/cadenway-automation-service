@@ -17,5 +17,8 @@ export interface AutomationRunReservation {
 
   /** Rule action as it stood when reserved. */
   readonly action: AutomationAction;
+
+  /** False when the claimant must still read the quota status before choosing to execute. */
+  readonly executionDecided: boolean;
   // #endregion
 }

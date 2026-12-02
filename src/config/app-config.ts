@@ -44,6 +44,9 @@ import { z } from 'zod';
  * `AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED` enables new comment reservations
  * with the Task transport, and notification reservations when `NOTIFICATION_SERVICE_URL`
  * is also configured.
+ * `AUTOMATION_RUNS_QUOTA_ENFORCED` makes the worker skip new executions while Billing reports the
+ * monthly automation run allowance as used up. It requires the Automation signing key and
+ * `BILLING_SERVICE_URL`; when Billing cannot answer, executions run.
  *
  * @type {BaseConfig & DatabaseConfig & MessagingConfig & InternalTokenVerifierConfig}
  */
@@ -59,6 +62,8 @@ export type AppConfig = BaseConfig &
       InternalTokenSignerConfig['INTERNAL_TOKEN_PRIVATE_JWK'] | undefined;
     readonly TASK_SERVICE_URL?: string | undefined;
     readonly NOTIFICATION_SERVICE_URL?: string | undefined;
+    readonly AUTOMATION_RUNS_QUOTA_ENFORCED: boolean;
+    readonly BILLING_SERVICE_URL?: string | undefined;
   };
 
 /**
@@ -94,12 +99,31 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       .enum(['true', 'false'])
       .default('false')
       .transform((value) => value === 'true'),
+    AUTOMATION_RUNS_QUOTA_ENFORCED: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    BILLING_SERVICE_URL: z
+      .union([z.url({ protocol: /^https?$/u }), z.literal('')])
+      .transform((value) => value || undefined)
+      .optional(),
     AUTOMATION_CURSOR_SIGNING_KEY: z
       .string()
       .regex(/^[\da-f]{64}$/iu)
       .optional(),
   })
   .superRefine((config, ctx) => {
+    if (config.AUTOMATION_RUNS_QUOTA_ENFORCED) {
+      for (const name of ['INTERNAL_TOKEN_PRIVATE_JWK', 'BILLING_SERVICE_URL'] as const) {
+        if (config[name] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [name],
+            message: 'Required to enforce the monthly automation run allowance.',
+          });
+        }
+      }
+    }
     if (
       !config.AUTOMATION_TASK_TRIGGERS_ENABLED &&
       !config.AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED

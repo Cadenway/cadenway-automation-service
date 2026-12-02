@@ -25,6 +25,7 @@ const run: AutomationRun = {
   createdAt: new Date('2026-11-08T09:00:00.000Z'),
   updatedAt: new Date(envelope.occurredAt),
   executedAt: new Date(envelope.occurredAt),
+  executionDecided: true,
 };
 
 function setup() {

@@ -15,6 +15,7 @@ import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { AutomationExecutedOutbox } from '../../../../messaging/outbox/runs/automation-executed-outbox.adapter.js';
+import type { AutomationRunClaim } from '../../../../../application/models/runs/automation-run-claim.model.js';
 import { automationRuns } from '../../schemas/runs/automation-runs.schema.js';
 import { DrizzleAutomationRunsUnitOfWork } from '../../transactions/runs/drizzle-automation-runs.unit-of-work.js';
 import { DrizzleAutomationRunsReader } from './drizzle-automation-runs.repository.js';
@@ -32,6 +33,7 @@ const reservation = {
   ruleAuthorUserId: actor,
   taskKey: 'CAD-482',
   action: { type: 'priority', priority: 'high' },
+  executionDecided: true,
 } as const;
 
 function compose(...args: readonly string[]): string {
@@ -58,6 +60,7 @@ describe('automation run persistence', () => {
   let runner: TenantTransactionRunner;
   let unit: DrizzleAutomationRunsUnitOfWork;
   let reader: DrizzleAutomationRunsReader;
+  let reserved: AutomationRunClaim | undefined;
 
   beforeAll(async () => {
     compose('up', '--detach', '--wait', '--wait-timeout', '120', 'postgres');
@@ -84,8 +87,8 @@ describe('automation run persistence', () => {
     compose('down', '--volumes', '--remove-orphans');
   });
 
-  it('reserves one immutable intent across concurrent deliveries and isolates tenants', async () => {
-    const [first, replay] = await Promise.all(
+  it('claims one immutable intent across concurrent deliveries and isolates tenants', async () => {
+    const claims = await Promise.all(
       [
         reservation,
         { ...reservation, action: { type: 'priority' as const, priority: 'other' } },
@@ -95,9 +98,16 @@ describe('automation run persistence', () => {
         ),
       ),
     );
-    expect(first?.id).toEqual(replay?.id);
-    expect(first?.action).toEqual(replay?.action);
-    expect(first?.id).toMatch(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab]/u);
+    const winners = claims.filter((claim) => claim !== null);
+    expect(winners).toHaveLength(1);
+    reserved = winners[0];
+    const stored = await inOrganization(organization, () =>
+      unit.run(organization, (transaction) => transaction.findBySource(ruleId, eventId)),
+    );
+    expect(stored?.id).toEqual(reserved?.run.id);
+    expect(stored?.action).toEqual(reserved?.run.action);
+    expect(reserved?.leaseToken).toMatch(/^[\da-f]{8}-/u);
+    expect(stored?.id).toMatch(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab]/u);
     expect(
       await inOrganization(otherOrganization, () =>
         unit.run(otherOrganization, (transaction) => transaction.findBySource(ruleId, eventId)),
@@ -115,18 +125,16 @@ describe('automation run persistence', () => {
   });
 
   it('settles once and rolls the outcome back when the transaction-bound event append fails', async () => {
-    const pending = await inOrganization(organization, () =>
-      unit.run(organization, (transaction) => transaction.findBySource(ruleId, eventId)),
-    );
-    if (pending === null) throw new Error('Missing reserved run.');
+    const pending = reserved;
+    if (pending === undefined) throw new Error('Missing reserved run.');
     const failing = new DrizzleAutomationRunsUnitOfWork(runner, vocabulary, () =>
       Promise.reject(new Error('outbox unavailable')),
     );
     await expect(
       inOrganization(organization, () =>
         failing.run(organization, async (transaction) => {
-          expect(await transaction.settle(pending.id, 'applied')).toBe(true);
-          await transaction.appendExecuted(pending);
+          expect(await transaction.settle(pending, 'applied')).toBe(true);
+          await transaction.appendExecuted(pending.run);
         }),
       ),
     ).rejects.toThrow('outbox unavailable');
@@ -137,7 +145,7 @@ describe('automation run persistence', () => {
     const outcomes = await Promise.all(
       [1, 2].map(() =>
         inOrganization(organization, () =>
-          unit.run(organization, (transaction) => transaction.settle(pending.id, 'applied')),
+          unit.run(organization, (transaction) => transaction.settle(pending, 'applied')),
         ),
       ),
     );
@@ -147,12 +155,13 @@ describe('automation run persistence', () => {
   it('pages only applied runs under a fixed upper bound and a 100-candidate budget', async () => {
     const noOp = await inOrganization(organization, () =>
       unit.run(organization, async (transaction) => {
-        const run = await transaction.reserve({
+        const claim = await transaction.reserve({
           ...reservation,
           sourceEventId: '01938f6e-0000-7003-8000-000000000001',
         });
-        expect(await transaction.settle(run.id, 'no_op')).toBe(true);
-        return run.id;
+        if (claim === null) throw new Error('Expected a claim.');
+        expect(await transaction.settle(claim, 'no_op')).toBe(true);
+        return claim.run.id;
       }),
     );
     await inOrganization(organization, () =>
@@ -239,16 +248,18 @@ describe('automation run persistence', () => {
         outbox.append(scope, run),
       );
       const sourceEventId = '01938f6e-0000-7004-8000-000000000001';
-      const pending = await inOrganization(organization, () =>
+      const claim = await inOrganization(organization, () =>
         executing.run(organization, (transaction) =>
           transaction.reserve({ ...reservation, sourceEventId }),
         ),
       );
+      if (claim === null) throw new Error('Expected a claim.');
+      const pending = claim.run;
 
       const settle = () =>
         inOrganization(organization, () =>
           executing.run(organization, async (transaction) => {
-            const changed = await transaction.settle(pending.id, 'applied');
+            const changed = await transaction.settle(claim, 'applied');
             if (changed) await transaction.appendExecuted(pending);
             return changed;
           }),

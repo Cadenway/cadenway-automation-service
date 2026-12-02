@@ -16,6 +16,11 @@
 # and subscriptions. Comments need Task. Notifications also need Notification. Keep the action
 # transports configured while admission is paused so the worker can settle reserved actions.
 #
+# AUTOMATION_RUNS_QUOTA_ENFORCED makes the worker read the monthly automation run allowance from
+# billing-service at BILLING_SERVICE_URL, signed the same way, and skip executions once it is used
+# up. Billing must list automation-service with AUTOMATION_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS in its
+# trusted issuers before it is turned on; when Billing cannot answer, executions run.
+#
 # MIGRATION_DATABASE_URL is deliberately absent: the GitOps agent of cadenway-ops hands the
 # migrator's URL to the one-off migration container only (docs/database.md there), so the running
 # service never holds the owner credentials of its schema.
@@ -39,6 +44,8 @@ services:
       AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED: ${AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED:-false}
       AUTOMATION_CURSOR_SIGNING_KEY: ${AUTOMATION_CURSOR_SIGNING_KEY:-}
       NOTIFICATION_SERVICE_URL: ${NOTIFICATION_SERVICE_URL:-}
+      AUTOMATION_RUNS_QUOTA_ENFORCED: ${AUTOMATION_RUNS_QUOTA_ENFORCED:-false}
+      BILLING_SERVICE_URL: ${BILLING_SERVICE_URL:-}
     networks:
       - internal
     healthcheck:
