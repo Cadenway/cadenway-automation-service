@@ -20,25 +20,36 @@ function fixture(enabled: boolean) {
   const work = vi.fn().mockResolvedValue(undefined);
   const execute = vi.fn().mockResolvedValue({ pages: 1, recorded: 1 });
   const resume = vi.fn().mockResolvedValue({ resumed: 2 });
+  const reconcile = vi.fn().mockResolvedValue({
+    outcome: 'complete',
+    scheduled: 1,
+    released: 1,
+    fenced: 0,
+    unknown: ['019a5f42-4d8f-7a3c-8e5b-7f9a1b3c5d72'],
+  });
   const handler = new RecoverDeletedOrganizationsHandler(
     { work },
     scheduler,
     { execute: resume },
     { execute },
+    { execute: reconcile },
     'automation.recover',
     enabled,
   );
-  return { handler, scheduler, work, execute, resume };
+  return { handler, scheduler, work, execute, resume, reconcile };
 }
 
 describe('RecoverDeletedOrganizationsHandler', () => {
   it('schedules the recovery every ten minutes and runs it for a system job when enabled', async () => {
-    const { handler, scheduler, work, execute, resume } = fixture(true);
+    const { handler, scheduler, work, execute, resume, reconcile } = fixture(true);
 
     await handler.onApplicationBootstrap();
     await handler.handle(job(null));
     expect(resume.mock.invocationCallOrder[0]).toBeLessThan(
       execute.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(execute.mock.invocationCallOrder[0]).toBeLessThan(
+      reconcile.mock.invocationCallOrder[0] ?? 0,
     );
 
     expect(scheduler.schedule).toHaveBeenCalledWith('automation.recover', '*/10 * * * *', {
@@ -62,8 +73,30 @@ describe('RecoverDeletedOrganizationsHandler', () => {
     expect(execute).toHaveBeenCalledOnce();
   });
 
+  it('reconciles no stop when the read of the tombstones fails', async () => {
+    const { handler, execute, reconcile } = fixture(true);
+    execute.mockRejectedValueOnce(new Error('The deleted organizations export is unavailable.'));
+
+    await expect(handler.handle(job(null))).rejects.toThrow('unavailable');
+
+    expect(reconcile).not.toHaveBeenCalled();
+  });
+
+  it('completes the job when the reconciliation is unavailable, leaving it due', async () => {
+    const { handler, reconcile } = fixture(true);
+    reconcile.mockResolvedValueOnce({
+      outcome: 'unavailable',
+      scheduled: 0,
+      released: 0,
+      fenced: 0,
+      unknown: [],
+    });
+
+    await expect(handler.handle(job(null))).resolves.toBeUndefined();
+  });
+
   it('removes the schedule and recovers nothing when disabled', async () => {
-    const { handler, scheduler, work, execute, resume } = fixture(false);
+    const { handler, scheduler, work, execute, resume, reconcile } = fixture(false);
 
     await handler.onApplicationBootstrap();
     await handler.handle(job(null));
@@ -74,5 +107,6 @@ describe('RecoverDeletedOrganizationsHandler', () => {
     expect(work).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
     expect(resume).not.toHaveBeenCalled();
+    expect(reconcile).not.toHaveBeenCalled();
   });
 });

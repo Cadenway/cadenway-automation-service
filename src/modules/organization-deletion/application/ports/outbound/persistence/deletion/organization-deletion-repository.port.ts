@@ -22,15 +22,23 @@ export interface OrganizationDeletionRepository {
   save(state: OrganizationDeletion): Promise<void>;
 
   /**
+   * Writes `next` only while the stored row still holds the applied sequence, the terminal fence
+   * and the absence of tombstone of `held`, the state read with `lock` in the same transaction.
+   * Resolves whether it wrote, so a reconciliation never overwrites an event applied meanwhile.
+   */
+  replace(held: OrganizationDeletion, next: OrganizationDeletion): Promise<boolean>;
+
+  /**
    * Lists up to `limit` organizations deleted for good whose erasure has not finished and whose
    * next attempt is due, the longest due first. Needs a system transaction: it spans organizations.
    */
   listDueErasures(limit: number): Promise<readonly string[]>;
 
   /**
-   * Lists up to `limit` organizations whose runs a scheduling stopped, without tombstone, whose
-   * `deleteAt` is at or before `before`. Needs a system transaction: it spans organizations.
+   * Lists up to `limit` organizations whose runs are stopped, without tombstone nor terminal fence,
+   * with or without a recorded `deleteAt`, by ascending organization after `after` (`null` for the
+   * first). Needs a system transaction: it spans organizations.
    */
-  listReleasableStops(before: Date, limit: number): Promise<readonly string[]>;
+  listOpenStops(after: string | null, limit: number): Promise<readonly string[]>;
   // #endregion
 }

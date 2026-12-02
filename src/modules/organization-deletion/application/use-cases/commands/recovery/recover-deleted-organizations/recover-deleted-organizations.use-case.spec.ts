@@ -34,18 +34,28 @@ describe('RecoverDeletedOrganizations', () => {
 
     await expect(
       new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 2, recorded: 2, released: 0 });
+    ).resolves.toEqual({ pages: 2, recorded: 2 });
     expect(page.mock.calls).toEqual([[null], ['c1']]);
     expect(memory.states.get(studioPivot)).toMatchObject({ deletedAt, erasedAt: null });
     expect(memory.states.get(atelierNord)).toMatchObject({ deletedAt, erasureAttempts: 1 });
     expect(memory.erasures).toEqual([`${studioPivot}:1`, `${atelierNord}:1`]);
-    expect(memory.position).toEqual({ cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: now });
+    expect(memory.position).toEqual({
+      cursor: 'c1',
+      fullScanStartedAt: null,
+      lastFullScanAt: now,
+      reconciliationDue: true,
+    });
     expect(memory.transactions).toEqual(['system-read', 'system', 'system']);
   });
 
   it('goes on from the stored cursor between full scans and records nothing twice', async () => {
     const memory = deletionMemory();
-    memory.position = { cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: hourAgo };
+    memory.position = {
+      cursor: 'c1',
+      fullScanStartedAt: null,
+      lastFullScanAt: hourAgo,
+      reconciliationDue: false,
+    };
     const [, deleted] = OrganizationDeletion.initial(atelierNord).delete(6, deletedAt);
     memory.states.set(atelierNord, deleted.finishErasure(deletedAt).snapshot);
     const { adapter, page } = source({
@@ -54,7 +64,7 @@ describe('RecoverDeletedOrganizations', () => {
 
     await expect(
       new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 0, released: 0 });
+    ).resolves.toEqual({ pages: 1, recorded: 0 });
     expect(page.mock.calls).toEqual([['c1']]);
     expect(memory.states.get(atelierNord)?.appliedSequence).toBe(6);
     expect(memory.erasures).toEqual([]);
@@ -62,26 +72,42 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c1',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
+      reconciliationDue: false,
     });
   });
 
   it('starts a daily full scan from the first page, which finds a tombstone behind the cursor', async () => {
     const memory = deletionMemory();
-    memory.position = { cursor: 'c9', fullScanStartedAt: null, lastFullScanAt: twoDaysAgo };
+    memory.position = {
+      cursor: 'c9',
+      fullScanStartedAt: null,
+      lastFullScanAt: twoDaysAgo,
+      reconciliationDue: false,
+    };
     const { adapter, page } = source({
       first: { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
     });
 
     await expect(
       new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 1, released: 0 });
+    ).resolves.toEqual({ pages: 1, recorded: 1 });
     expect(page.mock.calls).toEqual([[null]]);
-    expect(memory.position).toEqual({ cursor: null, fullScanStartedAt: null, lastFullScanAt: now });
+    expect(memory.position).toEqual({
+      cursor: null,
+      fullScanStartedAt: null,
+      lastFullScanAt: now,
+      reconciliationDue: true,
+    });
   });
 
   it('resumes a full scan spread over several runs and finishes it at the end of the export', async () => {
     const memory = deletionMemory();
-    memory.position = { cursor: 'c5', fullScanStartedAt: hourAgo, lastFullScanAt: twoDaysAgo };
+    memory.position = {
+      cursor: 'c5',
+      fullScanStartedAt: hourAgo,
+      lastFullScanAt: twoDaysAgo,
+      reconciliationDue: false,
+    };
     const { adapter, page } = source({
       c5: { items: [], nextCursor: 'c6' },
       c6: { items: [], nextCursor: null },
@@ -94,12 +120,18 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c6',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
+      reconciliationDue: true,
     });
   });
 
   it('starts a full scan from the first page when organization-service refuses the cursor', async () => {
     const memory = deletionMemory();
-    memory.position = { cursor: 'stale', fullScanStartedAt: null, lastFullScanAt: hourAgo };
+    memory.position = {
+      cursor: 'stale',
+      fullScanStartedAt: null,
+      lastFullScanAt: hourAgo,
+      reconciliationDue: false,
+    };
     const { adapter, page } = source({
       stale: 'rejected',
       first: { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
@@ -107,9 +139,14 @@ describe('RecoverDeletedOrganizations', () => {
 
     await expect(
       new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 1, released: 0 });
+    ).resolves.toEqual({ pages: 1, recorded: 1 });
     expect(page.mock.calls).toEqual([['stale'], [null]]);
-    expect(memory.position).toEqual({ cursor: null, fullScanStartedAt: null, lastFullScanAt: now });
+    expect(memory.position).toEqual({
+      cursor: null,
+      fullScanStartedAt: null,
+      lastFullScanAt: now,
+      reconciliationDue: true,
+    });
   });
 
   it('fails when the first page itself is refused, and on any other failure', async () => {
@@ -125,6 +162,21 @@ describe('RecoverDeletedOrganizations', () => {
     expect(memory.position).toBeNull();
   });
 
+  it('keeps a reconciliation of the stops due until it completes, across runs between full scans', async () => {
+    const memory = deletionMemory();
+    memory.position = {
+      cursor: 'c1',
+      fullScanStartedAt: null,
+      lastFullScanAt: hourAgo,
+      reconciliationDue: true,
+    };
+    const { adapter } = source({ c1: { items: [], nextCursor: null } });
+
+    await new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute();
+
+    expect(memory.position).toMatchObject({ cursor: 'c1', reconciliationDue: true });
+  });
+
   it('stops after twenty pages and reads no page once its signal aborted', async () => {
     const memory = deletionMemory();
     const page = vi.fn((cursor: string | null): Promise<DeletedOrganizationsRead> =>
@@ -135,57 +187,9 @@ describe('RecoverDeletedOrganizations', () => {
     );
     const recover = new RecoverDeletedOrganizations(memory.work, { page }, () => now);
 
-    await expect(recover.execute()).resolves.toEqual({ pages: 20, recorded: 0, released: 0 });
+    await expect(recover.execute()).resolves.toEqual({ pages: 20, recorded: 0 });
     page.mockClear();
     await expect(recover.execute(AbortSignal.abort())).rejects.toThrow();
     expect(page).not.toHaveBeenCalled();
-  });
-
-  it('starts again at the end of a full scan the runs whose stop outlived its deletion', async () => {
-    const memory = deletionMemory();
-    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
-      1,
-      new Date('2026-11-30T09:00:00.000Z'),
-    );
-    const [, recent] = OrganizationDeletion.initial(studioPivot).schedule(
-      1,
-      new Date('2026-12-01T12:00:00.000Z'),
-    );
-    memory.states.set(atelierNord, expired.snapshot);
-    memory.states.set(studioPivot, recent.snapshot);
-    const { adapter } = source({ first: { items: [], nextCursor: null } });
-
-    await expect(
-      new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 0, released: 1 });
-    expect(memory.states.get(atelierNord)).toMatchObject({
-      runsStopped: false,
-      stopDeleteAt: null,
-    });
-    expect(memory.states.get(studioPivot)).toMatchObject({ runsStopped: true });
-  });
-
-  it('releases no stop outside a finished full scan, nor one the scan found deleted', async () => {
-    const memory = deletionMemory();
-    memory.position = { cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: hourAgo };
-    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
-      1,
-      new Date('2026-11-01T09:00:00.000Z'),
-    );
-    memory.states.set(atelierNord, expired.snapshot);
-    const incremental = source({ c1: { items: [], nextCursor: null } });
-
-    await expect(
-      new RecoverDeletedOrganizations(memory.work, incremental.adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 0, released: 0 });
-
-    memory.position = { cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: twoDaysAgo };
-    const full = source({
-      first: { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
-    });
-    await expect(
-      new RecoverDeletedOrganizations(memory.work, full.adapter, () => now).execute(),
-    ).resolves.toEqual({ pages: 1, recorded: 1, released: 0 });
-    expect(memory.states.get(atelierNord)).toMatchObject({ runsStopped: true, deletedAt });
   });
 });

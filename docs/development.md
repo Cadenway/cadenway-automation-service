@@ -183,8 +183,9 @@ package exports them.
   provisioned by the migration container from `src/config/job-queues.ts`.
 
 `tests/organization-deletion.int-spec.ts` covers the ordering by `deletionSequence`, the runs
-stopped and started again, the erasure and its resumption, and the recovery from a local stand-in
-of the tombstone export.
+stopped and started again, the erasure and its resumption, the recovery from a local stand-in
+of the tombstone export, and the reconciliation of the stops from local stand-ins of the
+pending-deletion export and the deletion-state lookup, with the terminal fence.
 
 ## Minimum checks by change
 

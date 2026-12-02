@@ -105,7 +105,7 @@ export class OrganizationDeletedOrganizations implements DeletedOrganizationsSou
 }
 
 /** Reads the body as JSON, refusing one larger than `MAX_BODY_BYTES`. */
-async function readBody(response: Response): Promise<unknown> {
+export async function readBody(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (reader === undefined) throw new Error('Missing export response.');
   const chunks: Uint8Array[] = [];

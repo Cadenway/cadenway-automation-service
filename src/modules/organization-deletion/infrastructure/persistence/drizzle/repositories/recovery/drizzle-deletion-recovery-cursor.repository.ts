@@ -20,6 +20,7 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
         cursor: organizationDeletionRecovery.cursor,
         fullScanStartedAt: organizationDeletionRecovery.fullScanStartedAt,
         lastFullScanAt: organizationDeletionRecovery.lastFullScanAt,
+        reconciliationDue: organizationDeletionRecovery.reconciliationDue,
       })
       .from(organizationDeletionRecovery);
     return row ?? null;
@@ -27,13 +28,19 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
 
   /** Stores the position, inserting the row the first time. */
   public async save(position: DeletionRecoveryPosition): Promise<void> {
-    const { cursor, fullScanStartedAt, lastFullScanAt } = position;
+    const { cursor, fullScanStartedAt, lastFullScanAt, reconciliationDue } = position;
     await this.db
       .insert(organizationDeletionRecovery)
-      .values({ singleton: true, cursor, fullScanStartedAt, lastFullScanAt })
+      .values({ singleton: true, cursor, fullScanStartedAt, lastFullScanAt, reconciliationDue })
       .onConflictDoUpdate({
         target: organizationDeletionRecovery.singleton,
-        set: { cursor, fullScanStartedAt, lastFullScanAt, updatedAt: sql`now()` },
+        set: {
+          cursor,
+          fullScanStartedAt,
+          lastFullScanAt,
+          reconciliationDue,
+          updatedAt: sql`now()`,
+        },
       });
   }
   // #endregion

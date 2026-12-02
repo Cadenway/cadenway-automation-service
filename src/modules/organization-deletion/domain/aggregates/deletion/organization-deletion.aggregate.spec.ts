@@ -98,6 +98,8 @@ describe('OrganizationDeletion', () => {
         appliedSequence: -1,
         runsStopped: false,
         stopDeleteAt: null,
+        finalDeletionObserved: false,
+        finalDeletionSequence: null,
         deletedAt: null,
         erasedAt: null,
         erasureAttempts: 0,
@@ -110,6 +112,8 @@ describe('OrganizationDeletion', () => {
         appliedSequence: 3,
         runsStopped: false,
         stopDeleteAt: null,
+        finalDeletionObserved: false,
+        finalDeletionSequence: null,
         deletedAt,
         erasedAt: null,
         erasureAttempts: 0,
@@ -122,6 +126,8 @@ describe('OrganizationDeletion', () => {
         appliedSequence: 3,
         runsStopped: true,
         stopDeleteAt: null,
+        finalDeletionObserved: false,
+        finalDeletionSequence: null,
         deletedAt,
         erasedAt: null,
         erasureAttempts: -1,
@@ -134,6 +140,8 @@ describe('OrganizationDeletion', () => {
         appliedSequence: 3,
         runsStopped: true,
         stopDeleteAt: null,
+        finalDeletionObserved: false,
+        finalDeletionSequence: null,
         deletedAt: null,
         erasedAt: deletedAt,
         erasureAttempts: 0,
@@ -168,26 +176,172 @@ describe('OrganizationDeletion', () => {
     );
   });
 
-  it('keeps the deleteAt of the stop and releases it only after a full scan a day after it', () => {
+  describe('reconciliation of a stop', () => {
     const deleteAt = new Date('2027-01-01T10:00:00.000Z');
-    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, deleteAt);
-    expect(stopped.snapshot).toMatchObject({ runsStopped: true, stopDeleteAt: deleteAt });
+    const laterDeleteAt = new Date('2027-01-04T09:00:00.000Z');
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(3, deleteAt);
 
-    expect(stopped.releaseExpiredStop(new Date('2027-01-02T09:59:59.000Z'))).toBe(stopped);
-    const released = stopped.releaseExpiredStop(new Date('2027-01-02T10:00:00.000Z'));
-    expect(released.snapshot).toMatchObject({
-      appliedSequence: 1,
-      runsStopped: false,
-      stopDeleteAt: null,
+    it('keeps the deleteAt of the stop until a cancellation releases it', () => {
+      expect(stopped.snapshot).toMatchObject({ runsStopped: true, stopDeleteAt: deleteAt });
+      const [, cancelled] = stopped.cancel(4);
+      expect(cancelled.snapshot).toMatchObject({ runsStopped: false, stopDeleteAt: null });
     });
 
-    const [, deleted] = stopped.delete(2, deleteAt);
-    expect(deleted.snapshot.stopDeleteAt).toBeNull();
-    expect(deleted.releaseExpiredStop(new Date('2027-02-01T00:00:00.000Z'))).toBe(deleted);
-    const [, cancelled] = stopped.cancel(2);
-    expect(cancelled.snapshot).toMatchObject({ runsStopped: false, stopDeleteAt: null });
-    expect(() => OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null })).toThrow(
-      OrganizationDeletionError,
+    it.each([3, 4])(
+      'releases the stop on an active answer with sequence %i, at least the applied one',
+      (sequence) => {
+        const [outcome, released] = stopped.reconcile({
+          status: 'active',
+          deletionSequence: sequence,
+        });
+
+        expect(outcome).toBe('released');
+        expect(released.snapshot).toMatchObject({
+          appliedSequence: sequence,
+          runsStopped: false,
+          stopDeleteAt: null,
+        });
+        expect(released.cancel(sequence)).toEqual(['stale', released]);
+      },
     );
+
+    it('keeps the stop on an active answer older than the applied sequence', () => {
+      expect(stopped.reconcile({ status: 'active', deletionSequence: 2 })).toEqual([
+        'kept',
+        stopped,
+      ]);
+    });
+
+    it('records nothing on an active answer equal to the applied cancellation', () => {
+      const [, cancelled] = stopped.cancel(4);
+      expect(cancelled.reconcile({ status: 'active', deletionSequence: 4 })).toEqual([
+        'kept',
+        cancelled,
+      ]);
+    });
+
+    it('applies a newer pending deletion as its scheduling, so an older cancellation is stale', () => {
+      const [outcome, scheduled] = stopped.reconcile({
+        status: 'pending-deletion',
+        deletionSequence: 5,
+        deleteAt: laterDeleteAt,
+      });
+
+      expect(outcome).toBe('scheduled');
+      expect(scheduled.snapshot).toMatchObject({
+        appliedSequence: 5,
+        runsStopped: true,
+        stopDeleteAt: laterDeleteAt,
+      });
+      expect(scheduled.cancel(4)).toEqual(['stale', scheduled]);
+    });
+
+    it.each([2, 3])(
+      'keeps the stop and records nothing on a pending deletion with sequence %i, not newer',
+      (sequence) => {
+        expect(
+          stopped.reconcile({
+            status: 'pending-deletion',
+            deletionSequence: sequence,
+            deleteAt: laterDeleteAt,
+          }),
+        ).toEqual(['kept', stopped]);
+      },
+    );
+
+    it.each([null, 6])(
+      'records the terminal fence of a deleted answer with sequence %s, without tombstone',
+      (sequence) => {
+        const [outcome, fenced] = stopped.reconcile({
+          status: 'deleted',
+          deletionSequence: sequence,
+        });
+
+        expect(outcome).toBe('fenced');
+        expect(fenced.snapshot).toMatchObject({
+          appliedSequence: 3,
+          runsStopped: true,
+          stopDeleteAt: deleteAt,
+          finalDeletionObserved: true,
+          finalDeletionSequence: sequence,
+          deletedAt: null,
+          nextErasureAt: null,
+        });
+        expect(fenced.isFenced()).toBe(true);
+        expect(fenced.awaitsErasure()).toBe(false);
+      },
+    );
+
+    it('drops every later scheduling or cancellation after the fence, whatever its sequence', () => {
+      const [, fenced] = stopped.reconcile({ status: 'deleted', deletionSequence: null });
+
+      expect(fenced.cancel(99)).toEqual(['dropped', fenced]);
+      expect(fenced.cancel(1)).toEqual(['dropped', fenced]);
+      expect(fenced.schedule(100, laterDeleteAt)).toEqual(['dropped', fenced]);
+      expect(fenced.reconcile({ status: 'active', deletionSequence: 99 })).toEqual([
+        'kept',
+        fenced,
+      ]);
+    });
+
+    it('still applies the tombstone and its erasure after the fence', () => {
+      const [, fenced] = stopped.reconcile({ status: 'deleted', deletionSequence: 6 });
+      const [outcome, deleted] = fenced.delete(6, deletedAt);
+
+      expect(outcome).toBe('applied');
+      expect(deleted.snapshot).toMatchObject({
+        appliedSequence: 6,
+        runsStopped: true,
+        stopDeleteAt: null,
+        deletedAt,
+        nextErasureAt: deletedAt,
+      });
+      expect(deleted.awaitsErasure()).toBe(true);
+    });
+
+    it('fences runs a cancellation released meanwhile, stopping them without a deleteAt', () => {
+      const [, cancelled] = stopped.cancel(4);
+      const [outcome, fenced] = cancelled.reconcile({ status: 'deleted', deletionSequence: 5 });
+
+      expect(outcome).toBe('fenced');
+      expect(fenced.snapshot).toMatchObject({ runsStopped: true, stopDeleteAt: null });
+    });
+
+    it('reconciles a stop without recorded deleteAt the same way', () => {
+      const legacy = OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null });
+
+      expect(legacy.reconcile({ status: 'active', deletionSequence: 4 })[1].snapshot).toMatchObject(
+        { runsStopped: false, appliedSequence: 4 },
+      );
+      expect(
+        legacy.reconcile({ status: 'pending-deletion', deletionSequence: 4, deleteAt })[1].snapshot,
+      ).toMatchObject({ runsStopped: true, stopDeleteAt: deleteAt });
+    });
+
+    it('records nothing after the tombstone', () => {
+      const [, deleted] = stopped.delete(4, deletedAt);
+      expect(deleted.reconcile({ status: 'deleted', deletionSequence: 4 })).toEqual([
+        'kept',
+        deleted,
+      ]);
+    });
+
+    it('refuses an invalid sequence and a fence that breaks an invariant', () => {
+      expect(() => stopped.reconcile({ status: 'active', deletionSequence: -1 })).toThrow(
+        OrganizationDeletionError,
+      );
+      expect(() => stopped.reconcile({ status: 'deleted', deletionSequence: 0 })).toThrow(
+        OrganizationDeletionError,
+      );
+      expect(() =>
+        OrganizationDeletion.restore({
+          ...OrganizationDeletion.initial(atelierNord).snapshot,
+          finalDeletionObserved: true,
+        }),
+      ).toThrow(OrganizationDeletionError);
+      expect(() =>
+        OrganizationDeletion.restore({ ...stopped.snapshot, finalDeletionSequence: 4 }),
+      ).toThrow(OrganizationDeletionError);
+    });
   });
 });

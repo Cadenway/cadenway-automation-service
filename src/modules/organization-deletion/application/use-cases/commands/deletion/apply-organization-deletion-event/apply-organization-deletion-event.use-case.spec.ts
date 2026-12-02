@@ -63,6 +63,36 @@ describe('ApplyOrganizationDeletionEvent', () => {
     });
   });
 
+  it('drops scheduled and cancelled events after the terminal fence but applies the final deletion', async () => {
+    const memory = deletionMemory();
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, occurredAt);
+    const [, fenced] = stopped.reconcile({ status: 'deleted', deletionSequence: null });
+    memory.states.set(atelierNord, fenced.snapshot);
+    const apply = new ApplyOrganizationDeletionEvent(memory.work, () => occurredAt);
+    for (const kind of ['scheduled', 'cancelled'] as const) {
+      await expect(
+        apply.execute({
+          kind,
+          organizationId: atelierNord,
+          deletionSequence: 10,
+          occurredAt,
+          deleteAt: occurredAt,
+        }),
+      ).resolves.toEqual({ outcome: 'dropped', erasureEnqueued: false });
+    }
+    await expect(
+      apply.execute({
+        kind: 'deleted',
+        organizationId: atelierNord,
+        deletionSequence: 2,
+        occurredAt,
+        deleteAt: null,
+      }),
+    ).resolves.toEqual({ outcome: 'applied', erasureEnqueued: true });
+    expect(memory.states.get(atelierNord)?.deletedAt).toEqual(occurredAt);
+    expect(memory.erasures).toEqual([`${atelierNord}:1`]);
+  });
+
   it('records the tombstone with its erasure whatever the sequence applied and drops every later event', async () => {
     const memory = deletionMemory();
     const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(

@@ -19,6 +19,7 @@ import { AUTOMATION_TASK_TRIGGER_QUEUE } from '../src/config/job-queues.js';
 import { ResumeOrganizationErasures } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
 import { AreOrganizationRunsStopped } from '../src/modules/organization-deletion/public/deletion/are-organization-runs-stopped.js';
 import { EraseOrganization } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
+import { ReconcileOrganizationDeletionStops } from '../src/modules/organization-deletion/application/use-cases/commands/recovery/reconcile-organization-deletion-stops/reconcile-organization-deletion-stops.use-case.js';
 import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { SqlOrganizationDataEraser } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/erasure/sql-organization-data-eraser.repository.js';
 
@@ -26,7 +27,7 @@ import { SqlOrganizationDataEraser } from '../src/modules/organization-deletion/
 // started from compose.dev.yaml, with `AUTOMATION_ORGANIZATION_DELETION_ENABLED` and the Task
 // triggers on. The deletion and Task events are published to `EVENTS` with the `admin` user of the
 // `nats-streams` container; local HTTP servers play the Task action endpoint and the tombstone
-// export of organization-service.
+// export, the pending-deletion export and the deletion-state lookup of organization-service.
 
 const composeFile = fileURLToPath(new URL('../compose.dev.yaml', import.meta.url));
 const project = `cadenway-automation-orgdel-${String(process.pid)}`;
@@ -42,8 +43,20 @@ const resumedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e30';
 const recoveredOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e40';
 /** An organization whose erasure waits for a running trigger job. */
 const busyOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e50';
+/** An organization whose scheduling only the pending-deletion export reports. */
+const missedScheduling = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e70';
 /** An organization whose cancellation of deletion was missed. */
-const missedCancellation = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e70';
+const missedCancellation = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e80';
+/** An organization whose newer scheduling was missed. */
+const missedRescheduling = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e90';
+/** An organization whose final deletion only the lookup reports, stopped before any deleteAt. */
+const fencedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ea0';
+/** A stop of an organization the lookup does not know. */
+const unknownOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7eb0';
+/** A stop newer than the cancellation the lookup answers. */
+const newerStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ec0';
+/** A stop the lookup cannot confirm while organization-service fails. */
+const unconfirmedStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ed0';
 /** An organization whose erasure job was given up, then resumed. */
 const abandonedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e60';
 /** Camille Martin (CM), author of every rule of the spec. */
@@ -203,6 +216,14 @@ describe('organization deletion with PostgreSQL and NATS', () => {
   const exportPages = new Map<string, object>();
   /** The cursors and tokens the export was read with. */
   const exportCalls: { cursor: string | null; authorization: string | undefined }[] = [];
+  /** Pages of the pending-deletion export, by cursor (`''` for the first). */
+  const pendingPages = new Map<string, object>();
+  /** The answer of the lookup by organization; an organization without one is unknown. */
+  const lookupStates = new Map<string, object>();
+  /** The ids each lookup asked, and the token it carried. */
+  const lookupCalls: { ids: string[]; authorization: string | undefined }[] = [];
+  /** The status the lookup answers with: `200`, or a failure. */
+  let lookupStatus = 200;
   /** The paths of the Task actions called. */
   const taskCalls: string[] = [];
   /** The rule of Atelier Nord: on creation, set the priority. */
@@ -374,6 +395,37 @@ describe('organization deletion with PostgreSQL and NATS', () => {
 
     exportServer = createServer((incoming: IncomingMessage, response: ServerResponse) => {
       const url = new URL(incoming.url ?? '/', 'http://localhost');
+      if (url.pathname === '/internal/v1/pending-organization-deletions') {
+        const page = pendingPages.get(url.searchParams.get('cursor') ?? '') ?? {
+          items: [],
+          nextCursor: null,
+        };
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(page));
+        return;
+      }
+      if (url.pathname === '/internal/v1/organization-deletion-states/lookup') {
+        const chunks: Buffer[] = [];
+        incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
+        incoming.on('end', () => {
+          const { organizationIds } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            organizationIds: string[];
+          };
+          lookupCalls.push({ ids: organizationIds, authorization: incoming.headers.authorization });
+          if (lookupStatus !== 200) {
+            response.writeHead(lookupStatus).end();
+            return;
+          }
+          const body = {
+            items: organizationIds.flatMap((id) => {
+              const state = lookupStates.get(id);
+              return state === undefined ? [] : [{ organizationId: id, ...state }];
+            }),
+            unknown: organizationIds.filter((id) => !lookupStates.has(id)),
+          };
+          response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+        });
+        return;
+      }
       if (url.pathname !== '/internal/v1/deleted-organizations') {
         response.writeHead(404).end();
         return;
@@ -734,7 +786,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       exportCalls.length = 0;
       const recover = service().get(RecoverDeletedOrganizations);
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1 });
       await erased(recoveredOrganization);
       expect(await query('select cursor from organization_deletion_recovery')).toEqual([
         { cursor: 'after-first' },
@@ -742,7 +794,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await expectErased(recoveredOrganization);
 
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['after-first']);
       const token = exportCalls[0]?.authorization?.replace(/^Bearer /u, '') ?? '';
       const claims = JSON.parse(
@@ -756,7 +808,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await query("update organization_deletion_recovery set cursor = 'stale'");
       exportCalls.length = 0;
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['stale', null, 'after-first']);
 
       await query(
@@ -764,7 +816,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
             set cursor = 'after-first', last_full_scan_at = now() - interval '25 hours'`,
       );
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual([null, 'after-first']);
       expect(
         await query(
@@ -773,31 +825,214 @@ describe('organization deletion with PostgreSQL and NATS', () => {
         ),
       ).toEqual([{ cursor: 'after-first', full_scan_started_at: null, recent: true }]);
     });
+  });
 
-    it('starts the runs again when a full scan a day after deleteAt finds no tombstone', async () => {
+  describe('the reconciliation of the stops', () => {
+    const deleteAt = '2027-01-04T09:00:00.000Z';
+
+    /** Stores a stop of the organization at `sequence`, with or without its `deleteAt`. */
+    async function stopRuns(
+      organizationId: string,
+      sequence: number,
+      withDeleteAt: boolean,
+    ): Promise<void> {
       await query(
         `insert into organization_deletions (organization_id, applied_sequence, runs_stopped, stop_delete_at)
-         values ($1, 1, true, now() - interval '2 days')`,
-        [missedCancellation],
+         values ($1, $2, true, case when $3 then now() + interval '20 days' end)`,
+        [organizationId, sequence, withDeleteAt],
       );
+    }
+
+    async function stopOf(organizationId: string): Promise<unknown[]> {
+      return query(
+        `select applied_sequence, runs_stopped, stop_delete_at is not null as has_delete_at,
+                final_deletion_observed, final_deletion_sequence, deleted_at is not null as deleted
+           from organization_deletions where organization_id = $1`,
+        [organizationId],
+      );
+    }
+
+    async function runsStopped(organizationId: string): Promise<boolean> {
+      return runWithOrganizationContext(systemContext(organizationId), () =>
+        service().get(AreOrganizationRunsStopped).execute({ organizationId }),
+      );
+    }
+
+    /** Runs the recovery from a new full scan, then the reconciliation it makes due. */
+    async function fullRecovery(): Promise<unknown> {
       await query(
         `update organization_deletion_recovery
             set full_scan_started_at = null, last_full_scan_at = now() - interval '25 hours'`,
       );
+      await service().get(RecoverDeletedOrganizations).execute();
+      return service().get(ReconcileOrganizationDeletionStops).execute();
+    }
 
-      await expect(service().get(RecoverDeletedOrganizations).execute()).resolves.toEqual({
-        pages: 2,
-        recorded: 0,
+    async function due(): Promise<unknown[]> {
+      return query('select reconciliation_due from organization_deletion_recovery');
+    }
+
+    it('applies a missed scheduling, then applies each lookup answer to the stops the export did not list', async () => {
+      await stopRuns(missedCancellation, 1, true);
+      await stopRuns(missedRescheduling, 1, true);
+      await stopRuns(fencedOrganization, 2, false);
+      await stopRuns(unknownOrganization, 1, true);
+      await stopRuns(newerStop, 4, true);
+      pendingPages.set('', {
+        items: [
+          {
+            organizationId: missedScheduling.toUpperCase(),
+            deletionSequence: 3,
+            deletionId,
+            deleteAt,
+          },
+        ],
+        nextCursor: 'pending-2',
+      });
+      pendingPages.set('pending-2', { items: [], nextCursor: null });
+      lookupStates.set(missedCancellation, {
+        status: 'active',
+        deletionSequence: 2,
+        pendingDeletion: null,
+      });
+      lookupStates.set(missedRescheduling, {
+        status: 'pending-deletion',
+        deletionSequence: 3,
+        pendingDeletion: { deletionId, deleteAt },
+      });
+      lookupStates.set(fencedOrganization, {
+        status: 'deleted',
+        deletionSequence: null,
+        pendingDeletion: null,
+      });
+      lookupStates.set(newerStop, { status: 'active', deletionSequence: 3, pendingDeletion: null });
+      lookupCalls.length = 0;
+
+      await expect(fullRecovery()).resolves.toEqual({
+        outcome: 'complete',
+        scheduled: 2,
+        released: 1,
+        fenced: 1,
+        unknown: [unknownOrganization],
+      });
+
+      expect(lookupCalls.map((call) => call.ids)).toEqual([
+        [
+          missedCancellation,
+          missedRescheduling,
+          fencedOrganization,
+          unknownOrganization,
+          newerStop,
+        ],
+      ]);
+      expect(await due()).toEqual([{ reconciliation_due: false }]);
+      expect(await stopOf(missedScheduling)).toEqual([
+        {
+          applied_sequence: 3,
+          runs_stopped: true,
+          has_delete_at: true,
+          final_deletion_observed: false,
+          final_deletion_sequence: null,
+          deleted: false,
+        },
+      ]);
+      expect(await stopOf(missedCancellation)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: false, has_delete_at: false },
+      ]);
+      expect(await runsStopped(missedCancellation)).toBe(false);
+      expect(await stopOf(missedRescheduling)).toMatchObject([
+        { applied_sequence: 3, runs_stopped: true, has_delete_at: true },
+      ]);
+      expect(await stopOf(fencedOrganization)).toEqual([
+        {
+          applied_sequence: 2,
+          runs_stopped: true,
+          has_delete_at: false,
+          final_deletion_observed: true,
+          final_deletion_sequence: null,
+          deleted: false,
+        },
+      ]);
+      expect(await stopOf(unknownOrganization)).toMatchObject([
+        { applied_sequence: 1, runs_stopped: true, final_deletion_observed: false },
+      ]);
+      expect(await stopOf(newerStop)).toMatchObject([{ applied_sequence: 4, runs_stopped: true }]);
+      const token = lookupCalls[0]?.authorization?.replace(/^Bearer /u, '') ?? '';
+      const claims = JSON.parse(
+        Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+      ) as Record<string, unknown>;
+      expect(claims).toMatchObject({ iss: 'automation-service', aud: 'organization-service' });
+    });
+
+    it('ignores a late cancellation older than the reconciled scheduling', async () => {
+      await deliver(...deletionEvent('cancelled', missedScheduling, 2));
+
+      expect(await state(missedScheduling)).toEqual([
+        { applied_sequence: 3, runs_stopped: true, deleted: false },
+      ]);
+      expect(await runsStopped(missedScheduling)).toBe(true);
+    });
+
+    it('drops a late scheduling or cancellation after the terminal fence, whatever its sequence', async () => {
+      await deliver(...deletionEvent('cancelled', fencedOrganization, 9));
+      await deliver(...deletionEvent('scheduled', fencedOrganization, 10));
+
+      expect(await stopOf(fencedOrganization)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: true, final_deletion_observed: true, deleted: false },
+      ]);
+      expect(await runsStopped(fencedOrganization)).toBe(true);
+    });
+
+    it('still applies a late organization.deleted.v1 after the fence and erases the organization', async () => {
+      await seed(fencedOrganization, 1);
+
+      await deliver(...deletionEvent('deleted', fencedOrganization, 4));
+      await erased(fencedOrganization);
+
+      expect(await stopOf(fencedOrganization)).toEqual([
+        {
+          applied_sequence: 4,
+          runs_stopped: true,
+          has_delete_at: false,
+          final_deletion_observed: true,
+          final_deletion_sequence: null,
+          deleted: true,
+        },
+      ]);
+      await expectErased(fencedOrganization);
+    });
+
+    it('keeps the stop and stays due while the lookup answers 404 or 503, then completes', async () => {
+      await stopRuns(unconfirmedStop, 1, true);
+      lookupStates.set(unconfirmedStop, {
+        status: 'active',
+        deletionSequence: 2,
+        pendingDeletion: null,
+      });
+      const reconcile = service().get(ReconcileOrganizationDeletionStops);
+
+      for (const status of [404, 503]) {
+        lookupStatus = status;
+        await expect(fullRecovery()).resolves.toMatchObject({
+          outcome: 'unavailable',
+          released: 0,
+        });
+        expect(await stopOf(unconfirmedStop)).toMatchObject([
+          { applied_sequence: 1, runs_stopped: true },
+        ]);
+        expect(await due()).toEqual([{ reconciliation_due: true }]);
+      }
+
+      lookupStatus = 200;
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'complete',
         released: 1,
       });
-      expect(await state(missedCancellation)).toEqual([
-        { applied_sequence: 1, runs_stopped: false, deleted: false },
+      expect(await stopOf(unconfirmedStop)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: false },
       ]);
-      expect(
-        await runWithOrganizationContext(systemContext(missedCancellation), () =>
-          service().get(AreOrganizationRunsStopped).execute({ organizationId: missedCancellation }),
-        ),
-      ).toBe(false);
+      expect(await due()).toEqual([{ reconciliation_due: false }]);
+      await expect(reconcile.execute()).resolves.toMatchObject({ outcome: 'not-due' });
     });
   });
 });

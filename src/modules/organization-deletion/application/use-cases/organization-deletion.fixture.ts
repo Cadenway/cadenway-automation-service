@@ -78,14 +78,27 @@ export function deletionMemory(): DeletionMemory {
               .map((state) => state.organizationId)
               .slice(0, limit),
           ),
-        listReleasableStops: (before: Date, limit: number) =>
+        replace: (held: OrganizationDeletion, next: OrganizationDeletion) => {
+          const stored = states.get(held.snapshot.organizationId);
+          const holds =
+            stored?.appliedSequence === held.snapshot.appliedSequence &&
+            stored.finalDeletionObserved === held.snapshot.finalDeletionObserved &&
+            stored.deletedAt === null;
+          if (holds) states.set(next.snapshot.organizationId, next.snapshot);
+          return Promise.resolve(holds);
+        },
+        listOpenStops: (after: string | null, limit: number) =>
           Promise.resolve(
             [...states.values()]
               .filter(
                 (state) =>
-                  state.stopDeleteAt !== null && state.stopDeleteAt.getTime() <= before.getTime(),
+                  state.runsStopped &&
+                  state.deletedAt === null &&
+                  !state.finalDeletionObserved &&
+                  (after === null || state.organizationId > after),
               )
               .map((state) => state.organizationId)
+              .sort()
               .slice(0, limit),
           ),
       },
