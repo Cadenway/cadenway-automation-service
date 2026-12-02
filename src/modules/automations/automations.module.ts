@@ -12,6 +12,8 @@ import { OutboxWriter } from '@cadenway/nest-messaging/outbox';
 import { Module } from '@nestjs/common';
 
 import type { AppConfig } from '../../config/app-config.js';
+import { OrganizationDeletionModule } from '../organization-deletion/organization-deletion.module.js';
+import { AreOrganizationRunsStopped } from '../organization-deletion/public/deletion/are-organization-runs-stopped.js';
 import { AUTOMATION_TASK_TRIGGER_QUEUE } from '../../config/job-queues.js';
 import { availableAutomationActionTypes } from './application/models/rules/automation-action-availability.model.js';
 import { AdmitAutomationTaskTrigger } from './application/use-cases/commands/runs/admit-automation-task-trigger/admit-automation-task-trigger.use-case.js';
@@ -23,6 +25,7 @@ import { SetAutomationRuleEnabled } from './application/use-cases/commands/rules
 import { ListAutomationRules } from './application/use-cases/queries/rules/list-automation-rules/list-automation-rules.use-case.js';
 import { ListAutomationRunCandidates } from './application/use-cases/queries/runs/list-automation-run-candidates/list-automation-run-candidates.use-case.js';
 import { AutomationActionHttpAdapter } from './infrastructure/adapters/actions/automation-action-http.adapter.js';
+import { OrganizationDeletionActivityAdapter } from './infrastructure/adapters/organization-deletion/organization-deletion-activity.adapter.js';
 import { BillingAutomationRunsQuota } from './infrastructure/adapters/billing-service/billing-automation-runs-quota.adapter.js';
 import { AutomationCursorAuthentication } from './infrastructure/adapters/cursors/automation-cursor-authentication.adapter.js';
 import { AutomationRunSkipsTelemetry } from './infrastructure/adapters/telemetry/automation-run-skips-telemetry.adapter.js';
@@ -50,6 +53,7 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
 
 /** Composition boundary for organization-scoped automation rules and their execution history. */
 @Module({
+  imports: [OrganizationDeletionModule],
   controllers: [AutomationsController, AutomationRunsController],
   providers: [
     AutomationRecipientGuard,
@@ -120,14 +124,21 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
     },
     {
       provide: TaskAutomationTriggerHandler,
-      inject: [CONFIG, EventConsumers, PgBossAutomationTriggerJobs],
+      inject: [CONFIG, EventConsumers, PgBossAutomationTriggerJobs, AreOrganizationRunsStopped],
       useFactory: (
         config: AppConfig,
         consumers: EventConsumers,
         jobs: PgBossAutomationTriggerJobs,
+        runsStopped: AreOrganizationRunsStopped,
       ) =>
         config.AUTOMATION_TASK_TRIGGERS_ENABLED
-          ? new TaskAutomationTriggerHandler(consumers, new AdmitAutomationTaskTrigger(jobs))
+          ? new TaskAutomationTriggerHandler(
+              consumers,
+              new AdmitAutomationTaskTrigger(
+                jobs,
+                new OrganizationDeletionActivityAdapter(runsStopped),
+              ),
+            )
           : null,
     },
     {
@@ -138,6 +149,7 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
         TenantTransactionRunner,
         OutboxWriter,
         PgBossAutomationTriggerJobs,
+        AreOrganizationRunsStopped,
       ],
       useFactory: async (
         config: AppConfig,
@@ -145,6 +157,7 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
         runner: TenantTransactionRunner<DatabaseSchema>,
         outboxWriter: OutboxWriter,
         jobs: PgBossAutomationTriggerJobs,
+        runsStopped: AreOrganizationRunsStopped,
       ) => {
         const privateJwk = config.INTERNAL_TOKEN_PRIVATE_JWK;
         const baseUrl = config.TASK_SERVICE_URL;
@@ -189,12 +202,21 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
         const work = new DrizzleAutomationRunsUnitOfWork(runner, vocabulary, (scope, run) =>
           outbox.append(scope, run),
         );
+        const activity = new OrganizationDeletionActivityAdapter(runsStopped);
         const dispatch = new DispatchAutomationTaskTrigger(
           new DrizzleAutomationRulesReader(runner, vocabulary),
           jobs,
-          new ExecuteAutomationRule(work, actions, availableActions, undefined, enforcement),
+          new ExecuteAutomationRule(
+            work,
+            actions,
+            availableActions,
+            undefined,
+            enforcement,
+            activity,
+          ),
           availableActions,
           config.AUTOMATION_TASK_TRIGGERS_ENABLED,
+          activity,
         );
         return new AutomationTriggerJobHandler(
           workers,

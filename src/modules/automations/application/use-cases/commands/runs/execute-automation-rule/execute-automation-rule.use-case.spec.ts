@@ -700,4 +700,62 @@ describe('ExecuteAutomationRule', () => {
       expect(transaction.skip).not.toHaveBeenCalled();
     });
   });
+
+  it('claims nothing and acts on nothing while the deletion of the organization stops its runs', async () => {
+    const { transaction, work, actions } = setup();
+    vi.mocked(transaction.findBySource).mockResolvedValue(pending);
+    const activity = { areRunsStopped: vi.fn().mockResolvedValue(true) };
+    const command = new ExecuteAutomationRule(
+      work,
+      actions,
+      baseActions,
+      () => time,
+      null,
+      activity,
+    );
+
+    await expect(command.execute(input)).resolves.toEqual({ status: 'ignored' });
+    expect(activity.areRunsStopped).toHaveBeenCalledWith(organizationId);
+    expect(transaction.findBySource).not.toHaveBeenCalled();
+    expect(transaction.reserve).not.toHaveBeenCalled();
+    expect(transaction.claim).not.toHaveBeenCalled();
+    expect(actions.execute).not.toHaveBeenCalled();
+  });
+
+  it('gives its lease up without acting when the runs stop between the claim and the action', async () => {
+    const { transaction, work, actions } = setup();
+    const activity = {
+      areRunsStopped: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+    };
+    const command = new ExecuteAutomationRule(
+      work,
+      actions,
+      baseActions,
+      () => time,
+      null,
+      activity,
+    );
+
+    await expect(command.execute(input)).resolves.toEqual({ status: 'ignored' });
+    expect(transaction.reserve).toHaveBeenCalledOnce();
+    expect(transaction.release).toHaveBeenCalledExactlyOnceWith(claimed);
+    expect(actions.execute).not.toHaveBeenCalled();
+    expect(transaction.settle).not.toHaveBeenCalled();
+  });
+
+  it('runs as before once a newer cancellation started the runs again', async () => {
+    const { work, actions } = setup();
+    const activity = { areRunsStopped: vi.fn().mockResolvedValue(false) };
+    const command = new ExecuteAutomationRule(
+      work,
+      actions,
+      baseActions,
+      () => time,
+      null,
+      activity,
+    );
+
+    await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+    expect(activity.areRunsStopped).toHaveBeenCalledTimes(2);
+  });
 });

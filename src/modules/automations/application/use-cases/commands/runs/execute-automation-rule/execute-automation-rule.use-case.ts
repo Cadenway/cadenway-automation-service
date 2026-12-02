@@ -3,6 +3,7 @@ import type { AutomationRunClaim } from '../../../../models/runs/automation-run-
 import type { AutomationRunsQuotaStatus } from '../../../../models/runs/automation-runs-quota-status.model.js';
 import type { AutomationRun } from '../../../../models/runs/automation-run.model.js';
 import type { AutomationActionExecutor } from '../../../../ports/outbound/actions/runs/automation-action-executor.port.js';
+import type { AutomationOrganizationActivity } from '../../../../ports/outbound/deletion/runs/automation-organization-activity.port.js';
 import type { AutomationRunsQuota } from '../../../../ports/outbound/quotas/runs/automation-runs-quota.port.js';
 import type { AutomationRunSkips } from '../../../../ports/outbound/telemetry/runs/automation-run-skips.port.js';
 import type { AutomationRunsTransaction } from '../../../../ports/outbound/transactions/runs/automation-runs-transaction.port.js';
@@ -46,12 +47,18 @@ function claimedElsewhere(): Error {
  * without acting. A live claim held by another delivery makes this one fail for redelivery. Only
  * the claimant decides and commits, and it commits nothing once its lease was taken over. The
  * outcome is committed before the caller acknowledges the trigger.
+ *
+ * While the runs of the organization are stopped by its deletion, a delivery claims nothing and acts
+ * on nothing: the claim transaction reads the runs state first and the delivery ends `ignored`. A
+ * claimant reads it once more right before the action and, when the runs stopped meanwhile, gives
+ * its lease up and ends `ignored` without acting.
  */
 export class ExecuteAutomationRule {
   // #region Constructor
   /**
    * Binds the tenant transaction, the downstream action owner and rollout, and, when the monthly
-   * allowance is enforced, the quota reader. `null` executes every claimed action.
+   * allowance is enforced, the quota reader. `null` executes every claimed action. `activity`,
+   * the runs state of the organizations, is `null` only where no deletion state exists.
    */
   public constructor(
     private readonly work: AutomationRunsUnitOfWork,
@@ -59,6 +66,7 @@ export class ExecuteAutomationRule {
     private readonly availableActions: readonly AutomationAction['type'][],
     private readonly now: () => Date = () => new Date(),
     private readonly enforcement: QuotaEnforcement | null = null,
+    private readonly activity: AutomationOrganizationActivity | null = null,
   ) {}
   // #endregion
 
@@ -112,6 +120,10 @@ export class ExecuteAutomationRule {
       if (!decided) throw claimedElsewhere();
     }
     signal?.throwIfAborted();
+    if (await this.runsStopped(organizationId)) {
+      await this.release(organizationId, claim);
+      return { status: 'ignored' };
+    }
     const disposition = await this.actions.execute(run, signal);
     return this.finish(organizationId, claim, disposition);
   }
@@ -129,11 +141,17 @@ export class ExecuteAutomationRule {
     }
   }
 
+  /** Whether the deletion of the organization stopped its runs. */
+  private async runsStopped(organizationId: string): Promise<boolean> {
+    return this.activity !== null && (await this.activity.areRunsStopped(organizationId));
+  }
+
   /** Claims the key or reports why this delivery must not decide. */
   private async claim(
     transaction: AutomationRunsTransaction,
     input: ExecuteAutomationRuleInput,
   ): Promise<ClaimResult> {
+    if (await this.runsStopped(input.organizationId)) return { kind: 'ignored' };
     const existing = await transaction.findBySource(input.ruleId, input.sourceEventId);
     if (existing !== null) return this.claimExisting(transaction, existing);
     if (!input.allowNewReservation) return { kind: 'ignored' };

@@ -64,7 +64,7 @@ const otherOrganizationId = '01938f6e-0000-7000-8000-000000000002';
 const camilleMartinId = '01938f6e-8a42-7d5b-b2c9-5e1f3a6d9c24';
 
 /** Number of migrations applied on an empty test database. */
-const migrationCount = 7;
+const migrationCount = 8;
 
 /** Position of `0005_outbox_leases` in the journal: the legacy baseline stops before it. */
 const outboxLeasesMigration = 5;
@@ -385,12 +385,19 @@ describe('automation-service wiring', () => {
     );
 
     expect(tables.rows).toEqual(
-      ['automation_rules', 'automation_runs', 'automation_trigger_budget', ...platformTables].map(
-        (tablename) => ({
+      [
+        'automation_rules',
+        'automation_runs',
+        'automation_trigger_budget',
+        ...platformTables,
+        'organization_deletion_recovery',
+        'organization_deletions',
+      ]
+        .sort()
+        .map((tablename) => ({
           tablename,
           tableowner: 'automation_migrator',
-        }),
-      ),
+        })),
     );
     expect(journal.rows).toEqual([{ applied: migrationCount }]);
     const runChecks = await migrator.query<{ conname: string; convalidated: boolean }>(
@@ -799,6 +806,12 @@ describe('automation-service wiring', () => {
       { relname: 'automation_trigger_budget', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'event_versions', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'idempotency_keys', relrowsecurity: true, relforcerowsecurity: true },
+      {
+        relname: 'organization_deletion_recovery',
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
+      { relname: 'organization_deletions', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'outbox_events', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'processed_events', relrowsecurity: false, relforcerowsecurity: false },
     ]);
@@ -811,6 +824,10 @@ describe('automation-service wiring', () => {
       },
       { tablename: 'event_versions', policyname: 'event_versions_organization_isolation' },
       { tablename: 'idempotency_keys', policyname: 'idempotency_keys_organization_isolation' },
+      {
+        tablename: 'organization_deletions',
+        policyname: 'organization_deletions_organization_isolation',
+      },
       { tablename: 'outbox_events', policyname: 'outbox_events_organization_isolation' },
     ]);
   });

@@ -131,6 +131,11 @@ without an automatic replay.
   skipped execution never runs later, even after the month rolls over or the plan changes.
 - Only applied actions enter history and emit an execution fact. A no-op, skipped or failed
   action does not.
+- While the organization-deletion module reports the runs of an organization as stopped (from the
+  scheduling of its deletion until a newer cancellation, and for good once deleted), a Task
+  trigger is acknowledged without a fanout job, a queued page fans out nothing and a queued action
+  claims nothing and completes `ignored`. A claimant reads the state again before its action and
+  gives its lease up without acting when the runs stopped meanwhile.
 - A rule's delegation is recorded from the authenticated creator. The receiving service checks
   that this account still has the required authority before it applies an action.
 

@@ -1,6 +1,7 @@
 import { maxEnabledAutomationRules } from '../../../../../domain/policies/rules/automation-rule-capacity.policy.js';
 import type { AutomationAction } from '../../../../../domain/value-objects/rules/automation-action.value-object.js';
 import type { AutomationTaskTriggerJob } from '../../../../models/runs/automation-task-trigger-job.model.js';
+import type { AutomationOrganizationActivity } from '../../../../ports/outbound/deletion/runs/automation-organization-activity.port.js';
 import type { AutomationTriggerJobs } from '../../../../ports/outbound/jobs/runs/automation-trigger-jobs.port.js';
 import type { AutomationTriggerRulesReader } from '../../../../ports/outbound/persistence/rules/automation-trigger-rules-reader.port.js';
 import type { ExecuteAutomationRule } from '../execute-automation-rule/execute-automation-rule.use-case.js';
@@ -9,13 +10,17 @@ import type { DispatchAutomationTaskTriggerInput } from './dispatch-automation-t
 /** Dispatches a bounded fanout or one independently retryable action. */
 export class DispatchAutomationTaskTrigger {
   // #region Constructor
-  /** Binds the queue and action command with the admission policy for this worker. */
+  /**
+   * Binds the queue and action command with the admission policy for this worker, and the runs
+   * state of the organizations: a page of an organization whose runs are stopped fans out nothing.
+   */
   public constructor(
     private readonly rules: AutomationTriggerRulesReader,
     private readonly jobs: AutomationTriggerJobs,
     private readonly action: Pick<ExecuteAutomationRule, 'execute'>,
     private readonly availableActions: readonly AutomationAction['type'][],
     private readonly admissionEnabled: boolean,
+    private readonly activity: AutomationOrganizationActivity,
   ) {}
   // #endregion
 
@@ -44,6 +49,7 @@ export class DispatchAutomationTaskTrigger {
     }
 
     if (!this.admissionEnabled) return;
+    if (await this.activity.areRunsStopped(organizationId)) return;
     if (fact.type === 'status' && fact.previousStatus === fact.status) return;
     const { after } = job;
     const page = await this.rules.listTriggerCandidates(organizationId, {

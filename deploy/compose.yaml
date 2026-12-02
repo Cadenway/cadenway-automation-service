@@ -46,6 +46,10 @@ services:
       NOTIFICATION_SERVICE_URL: ${NOTIFICATION_SERVICE_URL:-}
       AUTOMATION_RUNS_QUOTA_ENFORCED: ${AUTOMATION_RUNS_QUOTA_ENFORCED:-false}
       BILLING_SERVICE_URL: ${BILLING_SERVICE_URL:-}
+      # Off until the NATS grants of the three deletion consumers reach the broker and Organization
+      # trusts the automation-service key (docs/development.md, "Organization deletion").
+      AUTOMATION_ORGANIZATION_DELETION_ENABLED: ${AUTOMATION_ORGANIZATION_DELETION_ENABLED:-false}
+      ORGANIZATION_SERVICE_URL: ${AUTOMATION_ORGANIZATION_SERVICE_URL:-}
     networks:
       - internal
     healthcheck:

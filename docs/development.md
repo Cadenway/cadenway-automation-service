@@ -82,19 +82,20 @@ value. `.env.example` holds a working local value for each;
 [cadenway-ops](https://github.com/Cadenway/cadenway-ops) (`docs/service-environment.md`) says where
 each value comes from on a server.
 
-| Variable                                              | Read by               | Value                                                                                                                                                           |
-| ----------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                                                | The service           | `3017`                                                                                                                                                          |
-| `NODE_ENV`, `LOG_LEVEL`, `LOG_PRETTY`                 | The service           | `production`, `info` and `false` when unset                                                                                                                     |
-| `DATABASE_URL`                                        | The service           | Application role `automation_app`                                                                                                                               |
-| `MIGRATION_DATABASE_URL`                              | `src/migrate.ts` only | Migrator role `automation_migrator`; required once a migration exists. The GitOps agent passes it to the migration container only, never to the running service |
-| `INTERNAL_TOKEN_AUDIENCE`                             | The service           | `automation-service`                                                                                                                                            |
-| `INTERNAL_TOKEN_TRUSTED_ISSUERS`                      | The service           | One line of JSON: the public keys of each backend allowed to call it                                                                                            |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`                         | `src/telemetry.ts`    | OTLP over HTTP; unset, nothing leaves the process                                                                                                               |
-| `NATS_URL`                                            | The service           | `nats://` URL of the broker                                                                                                                                     |
-| `NATS_USER`, `NATS_PASSWORD`                          | The service           | User `automation` and its password; inbox prefix `_INBOX.automation`                                                                                            |
-| `INTERNAL_TOKEN_ISSUER`, `INTERNAL_TOKEN_PRIVATE_JWK` | Nothing yet           | `automation-service` and its private key, to sign its calls once the first one is written                                                                       |
-| `TASK_SERVICE_URL`, `NOTIFICATION_SERVICE_URL`        | Nothing yet           | The services it calls; `http://localhost:3013` and `http://localhost:3016` locally                                                                              |
+| Variable                                                               | Read by               | Value                                                                                                                                                                               |
+| ---------------------------------------------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                                                 | The service           | `3017`                                                                                                                                                                              |
+| `NODE_ENV`, `LOG_LEVEL`, `LOG_PRETTY`                                  | The service           | `production`, `info` and `false` when unset                                                                                                                                         |
+| `DATABASE_URL`                                                         | The service           | Application role `automation_app`                                                                                                                                                   |
+| `MIGRATION_DATABASE_URL`                                               | `src/migrate.ts` only | Migrator role `automation_migrator`; required once a migration exists. The GitOps agent passes it to the migration container only, never to the running service                     |
+| `INTERNAL_TOKEN_AUDIENCE`                                              | The service           | `automation-service`                                                                                                                                                                |
+| `INTERNAL_TOKEN_TRUSTED_ISSUERS`                                       | The service           | One line of JSON: the public keys of each backend allowed to call it                                                                                                                |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`                                          | `src/telemetry.ts`    | OTLP over HTTP; unset, nothing leaves the process                                                                                                                                   |
+| `NATS_URL`                                                             | The service           | `nats://` URL of the broker                                                                                                                                                         |
+| `NATS_USER`, `NATS_PASSWORD`                                           | The service           | User `automation` and its password; inbox prefix `_INBOX.automation`                                                                                                                |
+| `INTERNAL_TOKEN_ISSUER`, `INTERNAL_TOKEN_PRIVATE_JWK`                  | Nothing yet           | `automation-service` and its private key, to sign its calls once the first one is written                                                                                           |
+| `TASK_SERVICE_URL`, `NOTIFICATION_SERVICE_URL`                         | Nothing yet           | The services it calls; `http://localhost:3013` and `http://localhost:3016` locally                                                                                                  |
+| `AUTOMATION_ORGANIZATION_DELETION_ENABLED`, `ORGANIZATION_SERVICE_URL` | The service           | `false` by default. When `true`, consumes the three deletion events of organization-service and recovers missed deletions from `ORGANIZATION_SERVICE_URL`; requires the signing key |
 
 The signing variables join `src/config/app-config.ts` with the first call, as
 `internalTokenSignerConfigShape` of the kit: `.env.example` cannot carry a private key, and a fresh
@@ -162,6 +163,28 @@ the broker enforces the permissions of cadenway-ops, the health routes (readines
 PostgreSQL is down and from the start of a shutdown, back to 200 once NATS returns) and the
 internal token. It moves to the fixtures of `@cadenway/nest-testing` once that
 package exports them.
+
+### Organization deletion
+
+`AUTOMATION_ORGANIZATION_DELETION_ENABLED` stays `false` until every prerequisite below is deployed
+(see "Rollout of the deletion" in `asyncapi/organization-service.yaml`):
+
+- The NATS grants of the `automation` user in cadenway-ops, for each of the three durable consumers
+  `automation-service__organization-deletion-scheduled`,
+  `automation-service__organization-deletion-cancelled` and
+  `automation-service__organization-deleted`: `$JS.API.CONSUMER.CREATE.EVENTS.<consumer>.<subject>`,
+  `$JS.API.CONSUMER.INFO.EVENTS.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.EVENTS.<consumer>` and
+  `$JS.ACK.EVENTS.<consumer>.>`, with the subjects `evt.organization.deletion-scheduled.v1`,
+  `evt.organization.deletion-cancelled.v1` and `evt.organization.deleted.v1`. `compose.dev.yaml`
+  already allows them locally.
+- `ORGANIZATION_SERVICE_URL` and `INTERNAL_TOKEN_PRIVATE_JWK`, whose public key organization-service
+  trusts for the issuer `automation-service`.
+- The queues `automation.erase-organization` and `automation.recover-deleted-organizations`,
+  provisioned by the migration container from `src/config/job-queues.ts`.
+
+`tests/organization-deletion.int-spec.ts` covers the ordering by `deletionSequence`, the runs
+stopped and started again, the erasure and its resumption, and the recovery from a local stand-in
+of the tombstone export.
 
 ## Minimum checks by change
 

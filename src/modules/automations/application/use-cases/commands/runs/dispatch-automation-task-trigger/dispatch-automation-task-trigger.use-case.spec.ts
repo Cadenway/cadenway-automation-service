@@ -31,7 +31,12 @@ function rule(last: string): AutomationRule {
   );
 }
 
-function setup(commentsEnabled = false, notificationConfigured = false, admissionEnabled = true) {
+function setup(
+  commentsEnabled = false,
+  notificationConfigured = false,
+  admissionEnabled = true,
+  runsStopped = false,
+) {
   const list = vi.fn<AutomationTriggerRulesReader['listTriggerCandidates']>();
   const enqueue = vi.fn<AutomationTriggerJobs['enqueue']>();
   const action = vi.fn<ExecuteAutomationRule['execute']>().mockResolvedValue({ status: 'ignored' });
@@ -41,6 +46,7 @@ function setup(commentsEnabled = false, notificationConfigured = false, admissio
     { execute: action },
     availableAutomationActionTypes(commentsEnabled, notificationConfigured),
     admissionEnabled,
+    { areRunsStopped: () => Promise.resolve(runsStopped) },
   );
   return { list, enqueue, action, dispatch, signal: new AbortController().signal };
 }
@@ -187,6 +193,16 @@ describe('DispatchAutomationTaskTrigger', () => {
         job: { kind: 'page', source, after: null },
       }),
     ).rejects.toThrow('Cancelled attempt');
+    expect(list).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('fans out nothing for an organization whose runs its deletion stopped', async () => {
+    const { dispatch, list, enqueue, action, signal } = setup(false, false, true, true);
+
+    await dispatch.execute({ organizationId, signal, job: { kind: 'page', source, after: null } });
+
     expect(list).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
     expect(action).not.toHaveBeenCalled();
