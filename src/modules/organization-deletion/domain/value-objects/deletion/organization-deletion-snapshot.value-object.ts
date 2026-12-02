@@ -18,8 +18,7 @@ export interface OrganizationDeletionSnapshot {
 
   /**
    * The `deleteAt` of the scheduling that stopped the runs, while they are stopped and no tombstone
-   * is recorded; `null` otherwise, and for a stop whose `deleteAt` is unknown (a terminal fence
-   * recorded while the runs were not stopped).
+   * is recorded; `null` otherwise.
    */
   readonly stopDeleteAt: Date | null;
 

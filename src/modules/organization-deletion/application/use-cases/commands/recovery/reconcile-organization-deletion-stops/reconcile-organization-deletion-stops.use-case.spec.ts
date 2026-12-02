@@ -14,17 +14,16 @@ const ateliersReunis = '019a5f41-3c7e-7f2b-9d4a-6e8f0a2b4c61';
 const maisonClaire = '019a5f42-4d8f-7a3c-8e5b-7f9a1b3c5d72';
 const deleteAt = new Date('2027-01-01T10:00:00.000Z');
 const laterDeleteAt = new Date('2027-01-04T09:00:00.000Z');
+/** The start of the full scan whose end made the reconciliation due. */
+const scanStartedAt = new Date('2026-12-02T09:00:00.000Z');
+/** The start of a newer full scan, finished by an overlapping run. */
+const newerScan = new Date('2026-12-03T09:00:00.000Z');
 const deletedAt = new Date('2026-11-20T03:00:00.000Z');
 
-/** A memory whose last full scan made the reconciliation due. */
+/** A memory whose last full scan made the reconciliation due, from the first page. */
 function dueMemory(): DeletionMemory {
   const memory = deletionMemory();
-  memory.position = {
-    cursor: 'c1',
-    fullScanStartedAt: null,
-    lastFullScanAt: deletedAt,
-    reconciliationDue: true,
-  };
+  memory.reconciliation = { scanStartedAt, cursor: null, exported: false };
   return memory;
 }
 
@@ -61,29 +60,22 @@ function source(
 
 const emptyExport = { first: { items: [], nextCursor: null } } as const;
 
+const nothing = { scheduled: 0, released: 0, fenced: 0, unknown: [] } as const;
+
 describe('ReconcileOrganizationDeletionStops', () => {
-  it('reads nothing while no full scan of the tombstones finished since the last reconciliation', async () => {
+  it('reads nothing while no full scan of the tombstones made a reconciliation due', async () => {
     const memory = deletionMemory();
     stop(memory, atelierNord, 1);
     const { adapter, pendingPage, lookup } = source(emptyExport, {});
 
     await expect(
       new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
-    ).resolves.toEqual({ outcome: 'not-due', scheduled: 0, released: 0, fenced: 0, unknown: [] });
-    memory.position = {
-      cursor: null,
-      fullScanStartedAt: null,
-      lastFullScanAt: deletedAt,
-      reconciliationDue: false,
-    };
-    await expect(
-      new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
-    ).resolves.toMatchObject({ outcome: 'not-due' });
+    ).resolves.toEqual({ outcome: 'not-due', ...nothing });
     expect(pendingPage).not.toHaveBeenCalled();
     expect(lookup).not.toHaveBeenCalled();
   });
 
-  it('applies each listed scheduling newer than the applied one, page by page, then clears the due mark', async () => {
+  it('applies each listed scheduling newer than the applied one, page by page, then clears the reconciliation', async () => {
     const memory = dueMemory();
     stop(memory, studioPivot, 4);
     const { adapter, pendingPage, lookup } = source(
@@ -102,7 +94,7 @@ describe('ReconcileOrganizationDeletionStops', () => {
 
     await expect(
       new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
-    ).resolves.toEqual({ outcome: 'complete', scheduled: 1, released: 0, fenced: 0, unknown: [] });
+    ).resolves.toEqual({ outcome: 'complete', ...nothing, scheduled: 1 });
     expect(pendingPage.mock.calls).toEqual([[null], ['p2']]);
     expect(memory.states.get(atelierNord)).toMatchObject({
       appliedSequence: 3,
@@ -114,7 +106,7 @@ describe('ReconcileOrganizationDeletionStops', () => {
       stopDeleteAt: deleteAt,
     });
     expect(lookup).not.toHaveBeenCalled();
-    expect(memory.position?.reconciliationDue).toBe(false);
+    expect(memory.reconciliation).toBeNull();
     expect(memory.transactions).toEqual([
       'system-read',
       'system',
@@ -149,19 +141,15 @@ describe('ReconcileOrganizationDeletionStops', () => {
     stop(memory, studioPivot, 3);
     stop(memory, ateliersReunis, 3);
     stop(memory, maisonClaire, 3);
-    const legacy = '019a5f43-5e90-7b4d-9f6c-8a0b2c4d6e83';
     const older = '019a5f44-6fa1-7c5e-8a7d-9b1c3d5e7f94';
     const notNewer = '019a5f45-70b2-7d6f-9b8e-0c2d4e6f8a05';
     stop(memory, older, 5);
     stop(memory, notNewer, 5);
-    const [, legacyStop] = OrganizationDeletion.initial(legacy).schedule(2, deleteAt);
-    memory.states.set(legacy, { ...legacyStop.snapshot, stopDeleteAt: null });
     const { adapter, lookup } = source(emptyExport, {
       [atelierNord]: { status: 'active', deletionSequence: 4 },
       [studioPivot]: { status: 'pending-deletion', deletionSequence: 6, deleteAt: laterDeleteAt },
       [ateliersReunis]: { status: 'deleted', deletionSequence: null },
       [maisonClaire]: 'unknown',
-      [legacy]: { status: 'active', deletionSequence: 2 },
       [older]: { status: 'active', deletionSequence: 4 },
       [notNewer]: { status: 'pending-deletion', deletionSequence: 5, deleteAt: laterDeleteAt },
     });
@@ -171,7 +159,7 @@ describe('ReconcileOrganizationDeletionStops', () => {
     ).resolves.toEqual({
       outcome: 'complete',
       scheduled: 1,
-      released: 2,
+      released: 1,
       fenced: 1,
       unknown: [maisonClaire],
     });
@@ -189,6 +177,7 @@ describe('ReconcileOrganizationDeletionStops', () => {
     expect(memory.states.get(ateliersReunis)).toMatchObject({
       appliedSequence: 3,
       runsStopped: true,
+      stopDeleteAt: deleteAt,
       finalDeletionObserved: true,
       finalDeletionSequence: null,
       deletedAt: null,
@@ -197,14 +186,13 @@ describe('ReconcileOrganizationDeletionStops', () => {
       appliedSequence: 3,
       runsStopped: true,
     });
-    expect(memory.states.get(legacy)).toMatchObject({ appliedSequence: 2, runsStopped: false });
     expect(memory.states.get(older)).toMatchObject({ appliedSequence: 5, runsStopped: true });
     expect(memory.states.get(notNewer)).toMatchObject({
       appliedSequence: 5,
       stopDeleteAt: deleteAt,
     });
     expect(memory.erasures).toEqual([]);
-    expect(memory.position?.reconciliationDue).toBe(false);
+    expect(memory.reconciliation).toBeNull();
   });
 
   it('looks up no stop the export listed, nor one fenced or deleted for good', async () => {
@@ -250,45 +238,134 @@ describe('ReconcileOrganizationDeletionStops', () => {
     expect(lookup.mock.calls.map(([batch]) => batch)).toEqual([ids.slice(0, 100), ids.slice(100)]);
   });
 
-  it('keeps every stop and stays due when the pending export cannot be read to its end', async () => {
+  it('reads ten pages of the export per run and goes on from the stored cursor at the next run', async () => {
     const memory = dueMemory();
     stop(memory, studioPivot, 1);
-    const { adapter, lookup } = source(
-      {
-        first: {
-          items: [{ organizationId: atelierNord, deletionSequence: 3, deleteAt }],
-          nextCursor: 'p2',
-        },
-        p2: 'unavailable',
-      },
-      { [studioPivot]: { status: 'active', deletionSequence: 2 } },
-    );
+    const pages: Record<string, PendingOrganizationDeletionPage> = {};
+    for (let page = 0; page < 12; page += 1) {
+      pages[page === 0 ? 'first' : `p${String(page)}`] = {
+        items: page === 0 ? [{ organizationId: studioPivot, deletionSequence: 1, deleteAt }] : [],
+        nextCursor: page === 11 ? null : `p${String(page + 1)}`,
+      };
+    }
+    const { adapter, pendingPage, lookup } = source(pages, {
+      [studioPivot]: { status: 'active', deletionSequence: 2 },
+    });
+    const reconcile = new ReconcileOrganizationDeletionStops(memory.work, adapter);
 
-    await expect(
-      new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
-    ).resolves.toEqual({
+    await expect(reconcile.execute()).resolves.toEqual({ outcome: 'in-progress', ...nothing });
+    expect(pendingPage).toHaveBeenCalledTimes(10);
+    expect(memory.reconciliation).toEqual({ scanStartedAt, cursor: 'p10', exported: false });
+    expect(lookup).not.toHaveBeenCalled();
+
+    pendingPage.mockClear();
+    await expect(reconcile.execute()).resolves.toEqual({ outcome: 'complete', ...nothing });
+    expect(pendingPage.mock.calls).toEqual([['p10'], ['p11']]);
+    // Listed on the first page of the export, in the earlier run: never looked up.
+    expect(lookup).not.toHaveBeenCalled();
+    expect(memory.states.get(studioPivot)).toMatchObject({ runsStopped: true });
+  });
+
+  it('keeps every stop and goes on from the page reached when the export cannot be read to its end', async () => {
+    const memory = dueMemory();
+    stop(memory, studioPivot, 1);
+    const pages: Record<string, PendingOrganizationDeletionPage | 'unavailable'> = {
+      first: {
+        items: [{ organizationId: atelierNord, deletionSequence: 3, deleteAt }],
+        nextCursor: 'p2',
+      },
+      p2: 'unavailable',
+    };
+    const { adapter, pendingPage, lookup } = source(pages, {
+      [studioPivot]: { status: 'active', deletionSequence: 2 },
+    });
+    const reconcile = new ReconcileOrganizationDeletionStops(memory.work, adapter);
+
+    await expect(reconcile.execute()).resolves.toEqual({
       outcome: 'unavailable',
+      ...nothing,
       scheduled: 1,
-      released: 0,
-      fenced: 0,
-      unknown: [],
     });
     expect(lookup).not.toHaveBeenCalled();
     expect(memory.states.get(studioPivot)).toMatchObject({ runsStopped: true });
-    expect(memory.position?.reconciliationDue).toBe(true);
+    expect(memory.reconciliation).toEqual({ scanStartedAt, cursor: 'p2', exported: false });
+
+    pages.p2 = { items: [], nextCursor: null };
+    pendingPage.mockClear();
+    await expect(reconcile.execute()).resolves.toMatchObject({ outcome: 'complete', released: 1 });
+    expect(pendingPage.mock.calls).toEqual([['p2']]);
+    expect(lookup.mock.calls).toEqual([[[studioPivot]]]);
   });
 
-  it('keeps the stop, records nothing and stays due when the lookup fails or is not served', async () => {
+  it('keeps the stop, records nothing and stays due after the export when the lookup fails', async () => {
     const memory = dueMemory();
     stop(memory, atelierNord, 1);
-    const { adapter, lookup } = source(emptyExport, {});
+    const { adapter, pendingPage, lookup } = source(emptyExport, {
+      [atelierNord]: { status: 'active', deletionSequence: 2 },
+    });
     lookup.mockRejectedValueOnce(new Error('The organization deletion states are unavailable.'));
+    const reconcile = new ReconcileOrganizationDeletionStops(memory.work, adapter);
+
+    await expect(reconcile.execute()).resolves.toMatchObject({
+      outcome: 'unavailable',
+      released: 0,
+    });
+    expect(memory.states.get(atelierNord)).toMatchObject({ appliedSequence: 1, runsStopped: true });
+    expect(memory.reconciliation).toEqual({ scanStartedAt, cursor: null, exported: true });
+
+    pendingPage.mockClear();
+    await expect(reconcile.execute()).resolves.toMatchObject({ outcome: 'complete', released: 1 });
+    expect(pendingPage).not.toHaveBeenCalled();
+  });
+
+  it('never clears the newer reconciliation an overlapping scan made due while it completes', async () => {
+    const memory = dueMemory();
+    stop(memory, atelierNord, 1);
+    const { adapter, lookup } = source(emptyExport, {
+      [atelierNord]: { status: 'active', deletionSequence: 2 },
+    });
+    lookup.mockImplementationOnce((ids: readonly string[]) => {
+      // An overlapping run finishes a newer full scan while this one confirms its stops.
+      memory.reconciliation = { scanStartedAt: newerScan, cursor: null, exported: false };
+      return Promise.resolve({
+        items: ids.map((organizationId: string) => ({
+          organizationId,
+          state: { status: 'active', deletionSequence: 2 } as const,
+        })),
+        unknown: [],
+      });
+    });
 
     await expect(
       new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
-    ).resolves.toMatchObject({ outcome: 'unavailable', released: 0 });
-    expect(memory.states.get(atelierNord)).toMatchObject({ appliedSequence: 1, runsStopped: true });
-    expect(memory.position?.reconciliationDue).toBe(true);
+    ).resolves.toMatchObject({ outcome: 'superseded', released: 1 });
+    expect(memory.reconciliation).toEqual({
+      scanStartedAt: newerScan,
+      cursor: null,
+      exported: false,
+    });
+  });
+
+  it('stops paging the export of a reconciliation a newer scan replaced, leaving the newer one', async () => {
+    const memory = dueMemory();
+    const { adapter, pendingPage } = source(
+      { first: { items: [], nextCursor: 'p2' }, p2: { items: [], nextCursor: null } },
+      {},
+    );
+    pendingPage.mockImplementationOnce(() => {
+      memory.reconciliation = { scanStartedAt: newerScan, cursor: null, exported: false };
+      return Promise.resolve({ items: [], nextCursor: 'p2' });
+    });
+
+    await expect(
+      new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(),
+    ).resolves.toMatchObject({ outcome: 'superseded' });
+    expect(pendingPage).toHaveBeenCalledOnce();
+    expect(memory.reconciliation).toEqual({
+      scanStartedAt: newerScan,
+      cursor: null,
+      exported: false,
+    });
   });
 
   it('lets an event applied before the answer commits win over the answer', async () => {
@@ -321,7 +398,7 @@ describe('ReconcileOrganizationDeletionStops', () => {
       new ReconcileOrganizationDeletionStops(memory.work, adapter).execute(AbortSignal.abort()),
     ).rejects.toThrow();
     expect(pendingPage).not.toHaveBeenCalled();
-    expect(memory.position?.reconciliationDue).toBe(true);
+    expect(memory.reconciliation).toEqual({ scanStartedAt, cursor: null, exported: false });
   });
 });
 

@@ -1,8 +1,9 @@
-ALTER TABLE "organization_deletions" DROP CONSTRAINT "organization_deletions_stop_check";--> statement-breakpoint
 DROP INDEX "organization_deletions_stop_delete_at_idx";--> statement-breakpoint
 ALTER TABLE "organization_deletions" ADD COLUMN "final_deletion_observed" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "organization_deletions" ADD COLUMN "final_deletion_sequence" integer;--> statement-breakpoint
-ALTER TABLE "organization_deletion_recovery" ADD COLUMN "reconciliation_due" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "organization_deletions" ADD COLUMN "pending_listed_scan_at" timestamp (3) with time zone;--> statement-breakpoint
+ALTER TABLE "organization_deletion_recovery" ADD COLUMN "reconciliation_scan_at" timestamp (3) with time zone;--> statement-breakpoint
+ALTER TABLE "organization_deletion_recovery" ADD COLUMN "reconciliation_cursor" text;--> statement-breakpoint
+ALTER TABLE "organization_deletion_recovery" ADD COLUMN "reconciliation_exported" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE INDEX "organization_deletions_open_stop_idx" ON "organization_deletions" USING btree ("organization_id") WHERE "organization_deletions"."runs_stopped" and "organization_deletions"."deleted_at" is null and not "organization_deletions"."final_deletion_observed";--> statement-breakpoint
-ALTER TABLE "organization_deletions" ADD CONSTRAINT "organization_deletions_fence_check" CHECK ((not "organization_deletions"."final_deletion_observed" or "organization_deletions"."runs_stopped") and ("organization_deletions"."final_deletion_sequence" is null or ("organization_deletions"."final_deletion_observed" and "organization_deletions"."final_deletion_sequence" >= 1)));--> statement-breakpoint
-ALTER TABLE "organization_deletions" ADD CONSTRAINT "organization_deletions_stop_check" CHECK ("organization_deletions"."stop_delete_at" is null or ("organization_deletions"."runs_stopped" and "organization_deletions"."deleted_at" is null));
+ALTER TABLE "organization_deletion_recovery" ADD CONSTRAINT "organization_deletion_recovery_reconciliation_check" CHECK (("organization_deletion_recovery"."reconciliation_cursor" is null or char_length("organization_deletion_recovery"."reconciliation_cursor") between 1 and 1024) and ("organization_deletion_recovery"."reconciliation_scan_at" is not null or ("organization_deletion_recovery"."reconciliation_cursor" is null and not "organization_deletion_recovery"."reconciliation_exported")));

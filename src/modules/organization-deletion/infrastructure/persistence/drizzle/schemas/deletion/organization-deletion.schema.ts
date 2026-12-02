@@ -7,7 +7,10 @@ import { boolean, check, index, integer, pgTable, timestamp, uuid } from 'drizzl
  * reconciliation of the stops reached: the highest `deletionSequence` applied, whether the runs of
  * its rules are stopped (with the `deleteAt` of the scheduling that stopped them, `stop_delete_at`,
  * when known), the terminal fence of a final deletion the lookup observed before any tombstone
- * (`final_deletion_observed`, with `final_deletion_sequence` when known), and its tombstone
+ * (`final_deletion_observed`, with `final_deletion_sequence` when known; its invariants live in the
+ * domain, so that no constraint refuses a write of the previous release), the reconciliation whose
+ * pending-deletion export listed it (`pending_listed_scan_at`, the start of the full scan that made
+ * that reconciliation due), and its tombstone
  * (`deleted_at`), kept for good after the erasure (`erased_at`) so a late event is dropped and no
  * trigger runs again. `erasure_attempts` and `next_erasure_at` schedule the erasure attempts, each
  * pushed back further than the one before. One row per organization, keyed by it, with forced
@@ -24,6 +27,7 @@ export const organizationDeletions = pgTable(
     stopDeleteAt: timestamp('stop_delete_at', { withTimezone: true, precision: 3 }),
     finalDeletionObserved: boolean('final_deletion_observed').notNull().default(false),
     finalDeletionSequence: integer('final_deletion_sequence'),
+    pendingListedScanAt: timestamp('pending_listed_scan_at', { withTimezone: true, precision: 3 }),
     deletedAt: timestamp('deleted_at', { withTimezone: true, precision: 3 }),
     erasedAt: timestamp('erased_at', { withTimezone: true, precision: 3 }),
     erasureAttempts: integer('erasure_attempts').notNull().default(0),
@@ -43,11 +47,7 @@ export const organizationDeletions = pgTable(
     ),
     check(
       'organization_deletions_stop_check',
-      sql`${table.stopDeleteAt} is null or (${table.runsStopped} and ${table.deletedAt} is null)`,
-    ),
-    check(
-      'organization_deletions_fence_check',
-      sql`(not ${table.finalDeletionObserved} or ${table.runsStopped}) and (${table.finalDeletionSequence} is null or (${table.finalDeletionObserved} and ${table.finalDeletionSequence} >= 1))`,
+      sql`(${table.stopDeleteAt} is not null) = (${table.runsStopped} and ${table.deletedAt} is null)`,
     ),
     index('organization_deletions_open_stop_idx')
       .on(table.organizationId)

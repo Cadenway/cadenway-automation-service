@@ -299,23 +299,21 @@ describe('OrganizationDeletion', () => {
       expect(deleted.awaitsErasure()).toBe(true);
     });
 
-    it('fences runs a cancellation released meanwhile, stopping them without a deleteAt', () => {
+    it('lets a cancellation applied meanwhile win over a deleted answer, leaving no stop to fence', () => {
       const [, cancelled] = stopped.cancel(4);
-      const [outcome, fenced] = cancelled.reconcile({ status: 'deleted', deletionSequence: 5 });
 
-      expect(outcome).toBe('fenced');
-      expect(fenced.snapshot).toMatchObject({ runsStopped: true, stopDeleteAt: null });
+      expect(cancelled.reconcile({ status: 'deleted', deletionSequence: 5 })).toEqual([
+        'kept',
+        cancelled,
+      ]);
     });
 
-    it('reconciles a stop without recorded deleteAt the same way', () => {
-      const legacy = OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null });
-
-      expect(legacy.reconcile({ status: 'active', deletionSequence: 4 })[1].snapshot).toMatchObject(
-        { runsStopped: false, appliedSequence: 4 },
-      );
-      expect(
-        legacy.reconcile({ status: 'pending-deletion', deletionSequence: 4, deleteAt })[1].snapshot,
-      ).toMatchObject({ runsStopped: true, stopDeleteAt: deleteAt });
+    it('never holds a stop without its deleteAt, which the previous release refuses to load', () => {
+      expect(() =>
+        OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null }),
+      ).toThrow(OrganizationDeletionError);
+      const [, fenced] = stopped.reconcile({ status: 'deleted', deletionSequence: null });
+      expect(fenced.snapshot.stopDeleteAt).toEqual(deleteAt);
     });
 
     it('records nothing after the tombstone', () => {

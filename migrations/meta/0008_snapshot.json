@@ -1,5 +1,5 @@
 {
-  "id": "f970a9af-4253-4e34-83f5-670782703d65",
+  "id": "acb8cc3e-7e52-4e16-bd1d-5012545b802d",
   "prevId": "5df0eb9e-87cd-47b3-adcf-8c1792c4e80c",
   "version": "7",
   "dialect": "postgresql",
@@ -458,6 +458,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "pending_listed_scan_at": {
+          "name": "pending_listed_scan_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "deleted_at": {
           "name": "deleted_at",
           "type": "timestamp (3) with time zone",
@@ -568,11 +574,7 @@
         },
         "organization_deletions_stop_check": {
           "name": "organization_deletions_stop_check",
-          "value": "\"organization_deletions\".\"stop_delete_at\" is null or (\"organization_deletions\".\"runs_stopped\" and \"organization_deletions\".\"deleted_at\" is null)"
-        },
-        "organization_deletions_fence_check": {
-          "name": "organization_deletions_fence_check",
-          "value": "(not \"organization_deletions\".\"final_deletion_observed\" or \"organization_deletions\".\"runs_stopped\") and (\"organization_deletions\".\"final_deletion_sequence\" is null or (\"organization_deletions\".\"final_deletion_observed\" and \"organization_deletions\".\"final_deletion_sequence\" >= 1))"
+          "value": "(\"organization_deletions\".\"stop_delete_at\" is not null) = (\"organization_deletions\".\"runs_stopped\" and \"organization_deletions\".\"deleted_at\" is null)"
         }
       },
       "isRLSEnabled": false
@@ -605,8 +607,20 @@
           "primaryKey": false,
           "notNull": false
         },
-        "reconciliation_due": {
-          "name": "reconciliation_due",
+        "reconciliation_scan_at": {
+          "name": "reconciliation_scan_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reconciliation_cursor": {
+          "name": "reconciliation_cursor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reconciliation_exported": {
+          "name": "reconciliation_exported",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
@@ -633,6 +647,10 @@
         "organization_deletion_recovery_cursor_check": {
           "name": "organization_deletion_recovery_cursor_check",
           "value": "\"organization_deletion_recovery\".\"cursor\" is null or char_length(\"organization_deletion_recovery\".\"cursor\") between 1 and 1024"
+        },
+        "organization_deletion_recovery_reconciliation_check": {
+          "name": "organization_deletion_recovery_reconciliation_check",
+          "value": "(\"organization_deletion_recovery\".\"reconciliation_cursor\" is null or char_length(\"organization_deletion_recovery\".\"reconciliation_cursor\") between 1 and 1024) and (\"organization_deletion_recovery\".\"reconciliation_scan_at\" is not null or (\"organization_deletion_recovery\".\"reconciliation_cursor\" is null and not \"organization_deletion_recovery\".\"reconciliation_exported\"))"
         }
       },
       "isRLSEnabled": false

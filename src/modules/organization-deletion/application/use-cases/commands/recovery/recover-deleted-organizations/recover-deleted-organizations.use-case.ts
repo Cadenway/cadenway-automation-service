@@ -102,6 +102,10 @@ export class RecoverDeletedOrganizations {
           }
         }
         await store.recovery.save(next);
+        const scanStart: Date | null = position.fullScanStartedAt;
+        if (page.nextCursor === null && scanStart !== null) {
+          await store.recovery.markReconciliationDue(scanStart);
+        }
         return added;
       }, false);
       position = next;
@@ -116,7 +120,6 @@ export class RecoverDeletedOrganizations {
       cursor: null,
       fullScanStartedAt: null,
       lastFullScanAt: null,
-      reconciliationDue: false,
     };
     if (position.fullScanStartedAt !== null) return position;
     const last: Date | null = position.lastFullScanAt;
@@ -131,10 +134,8 @@ export class RecoverDeletedOrganizations {
     return { ...position, cursor: null, fullScanStartedAt: this.now() };
   }
 
-  /**
-   * The position after a page: its next cursor, or the end of the full scan in progress, which
-   * makes the reconciliation of the stops due.
-   */
+  /** The position after a page: its next cursor, or the end of the full scan in progress. */
+
   private static after(
     position: DeletionRecoveryPosition,
     nextCursor: string | null,
@@ -145,7 +146,6 @@ export class RecoverDeletedOrganizations {
       cursor: position.cursor,
       fullScanStartedAt: null,
       lastFullScanAt: position.fullScanStartedAt,
-      reconciliationDue: true,
     };
   }
   // #endregion

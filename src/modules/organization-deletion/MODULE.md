@@ -26,10 +26,10 @@ proof of organization-service refuses an organization from the commit of its sch
 
 ## Owned tables
 
-| Table                            | Scope and data                                                                                                                                          |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped with their `deleteAt`, terminal fence, tombstone, erasure attempts, next attempt and end |
-| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export, the full scan times and whether a reconciliation is due                               |
+| Table                            | Scope and data                                                                                                                                                                                      |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped with their `deleteAt`, terminal fence, last reconciliation whose export listed it, tombstone, erasure attempts, next attempt and end |
+| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export, the full scan times, and the reconciliation due (its scan, its cursor in the pending-deletion export, whether that export ended)  |
 
 `organization_deletions` uses forced row-level security; the recovery writes it in system
 transactions. The tombstone is never removed.
@@ -76,17 +76,21 @@ Only while `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is on:
   1. every scheduling of the pending-deletion export newer than the applied sequence applies as a
      missed `organization.deletion-scheduled.v1`, recording its `deleteAt` and sequence, so a late
      cancellation of an older deletion is stale;
-  2. once that export is read to its end, each stop it did not list and without tombstone or fence,
-     with or without a recorded `deleteAt`, is confirmed with the lookup: `active` with a sequence
-     at least the applied one releases the stop and records that sequence as the cancellation;
-     `pending-deletion` with a greater sequence applies as its scheduling; `deleted` keeps the stop
-     and records the terminal fence (`final_deletion_observed`, with `final_deletion_sequence` when
-     not `null`) without the tombstone or the erasure, which only `organization.deleted.v1` or the
-     tombstone export bring; anything else, `unknown` included (logged as an anomaly), records
-     nothing.
+  2. once that export is read to its end, each stop it did not list and without tombstone or fence
+     is confirmed with the lookup: `active` with a sequence at least the applied one releases the
+     stop and records that sequence as the cancellation; `pending-deletion` with a greater sequence
+     applies as its scheduling; `deleted` keeps the stop and records the terminal fence
+     (`final_deletion_observed`, with `final_deletion_sequence` when not `null`) without the
+     tombstone or the erasure, which only `organization.deleted.v1` or the tombstone export bring;
+     anything else, `unknown` included (logged as an anomaly), records nothing. When an event
+     released the stop between the lookup and its transaction, that event wins and a `deleted`
+     answer records nothing: no stop is left to keep, and the tombstone stops the runs.
+- Every stop without tombstone keeps its `deleteAt` (`stop_delete_at`), fenced or not, as the check
+  of `0007` requires since the table exists: there is no stop without `deleteAt` to reconcile.
 - A reconciliation that cannot read organization-service to the end (an error, a `404` of a release
-  that does not serve the routes yet, a `503`) keeps every remaining stop and stays due: the next
-  run of the recovery starts it again from step 1. It applies the state only and sends nothing.
+  that does not serve the routes yet, a `503`) keeps every remaining stop and stays due where it
+  stood: the next run goes on from the stored cursor of the export, or with step 2 once the export
+  ended. It applies the state only and sends nothing.
 - `organization.deleted.v1`, or a tombstone of the export, is final whatever the sequence applied:
   it stops the runs for good, records the tombstone, and every later deletion event of the
   organization is dropped.
@@ -120,14 +124,19 @@ transaction; a failed batch rolls back alone and the retry resumes from what is 
 `automation.recover-deleted-organizations` runs every ten minutes: it first resumes up to 100 due
 erasures in one system transaction, then, whatever that did, reads each page outside any
 transaction and records its tombstones, their erasure jobs and the position reached in one system
-transaction, at most 20 pages per run. The page that finishes a full scan also marks the
-reconciliation of the stops due, in its transaction. Then, while it is due, the run reads each page
-of the pending-deletion export outside any transaction and applies its schedulings in one system
-transaction per page; it reads the open stops 100 at a time, looks each batch up outside any
-transaction, and applies each answer in a system transaction of its own, under the exclusive lock
-of the organization and with an update conditional on the applied sequence, the fence and the
-absence of tombstone it read, so an event applied meanwhile wins. A complete reconciliation clears
-the mark in a last system transaction.
+transaction, at most 20 pages per run. The page that finishes a full scan also makes a
+reconciliation of the stops due in its transaction, identified by the start of that scan, unless
+one of a newer scan is already due; a newer one restarts from the first page of the
+pending-deletion export. Then, while one is due, the run reads at most 10 pages of that export from
+the stored cursor, each outside any transaction, and applies its schedulings, marks the
+organizations listed (`pending_listed_scan_at`) and stores the next cursor in one system transaction
+per page. Once the export ended, it reads the open stops not listed 100 at a time, looks each batch
+up outside any transaction, and applies each answer in a system transaction of its own, under the
+exclusive lock of the organization and with an update conditional on the applied sequence, the
+fence and the absence of tombstone it read, so an event applied meanwhile wins. Every write of the
+progress, and the clearing of a complete reconciliation, is an update conditional on the scan that
+identifies it, touching neither the tombstone cursor nor a newer reconciliation an overlapping run
+made due.
 
 ## Decisions
 
@@ -138,5 +147,15 @@ the mark in a last system transaction.
 - Enabling the deletion requires `ORGANIZATION_SERVICE_URL` and `INTERNAL_TOKEN_PRIVATE_JWK`.
 - The reconciliation replaced the release of a stop by a full scan without tombstone a day after its
   `deleteAt`: the final deletion may be late, so only organization-service's answer releases a stop.
-  `stop_delete_at` is kept and now only records the `deleteAt`; it may be `null` on a stop (a fence
-  recorded on runs a cancellation had started meanwhile), which `0008` allows.
+  `stop_delete_at` is kept and now only records the `deleteAt`.
+- The fence invariants live in the domain, not in a database constraint, so `0008` adds no
+  constraint a write of the previous release could break; the previous release loads every row this
+  one writes, since a stop always keeps its `deleteAt`.
+- **Rollback floor**: once the organization deletion has been enabled, this release is the minimum
+  rollback target. The previous release ignores the terminal fence: it would apply a late
+  cancellation to a fenced stop, and its elapsed-time release would start the runs of a fenced
+  organization a day after its `deleteAt`. Roll back freely before the deletion is ever enabled;
+  after, roll forward only.
+- **Enable order**: deploy this release everywhere before organization-service turns
+  `ORGANIZATION_DELETION_ENABLED` on, and before `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is turned
+  on here.

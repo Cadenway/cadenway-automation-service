@@ -42,8 +42,8 @@ export class OrganizationDeletion {
   // #region Constructor
   /**
    * Checks the stored invariants: a tombstone or a terminal fence stops the runs, a fence sequence
-   * needs the fence, an erasure needs a tombstone, and a `deleteAt` belongs to a stop without
-   * tombstone.
+   * needs the fence, an erasure needs a tombstone, and every stop without tombstone, and only such a
+   * stop, keeps its `deleteAt` (which the previous release also requires to load a row).
    */
   private constructor(snapshot: OrganizationDeletionSnapshot) {
     if (!Number.isInteger(snapshot.appliedSequence) || snapshot.appliedSequence < 0) {
@@ -72,7 +72,10 @@ export class OrganizationDeletion {
     if ((snapshot.nextErasureAt === null) !== (snapshot.deletedAt === null)) {
       throw new OrganizationDeletionError('invalid-state');
     }
-    if (snapshot.stopDeleteAt !== null && (!snapshot.runsStopped || snapshot.deletedAt !== null)) {
+    if (
+      (snapshot.stopDeleteAt !== null) !==
+      (snapshot.runsStopped && snapshot.deletedAt === null)
+    ) {
       throw new OrganizationDeletionError('invalid-state');
     }
     this.snapshot = snapshot;
@@ -178,7 +181,8 @@ export class OrganizationDeletion {
    *   its `deleteAt` and sequence are recorded (`scheduled`); an older one records nothing;
    * - `deleted` keeps the runs stopped and records the terminal fence with its sequence when known
    *   (`fenced`), without the tombstone, which only `organization.deleted.v1` or the tombstone export
-   *   bring;
+   *   bring; when an event applied meanwhile started the runs again, there is no stop left to keep
+   *   and that event wins: nothing is recorded, and the tombstone stops the runs when it comes;
    * - any other answer, and any answer after the tombstone or the fence, records nothing (`kept`).
    */
   public reconcile(
@@ -212,11 +216,11 @@ export class OrganizationDeletion {
       case 'deleted': {
         const sequence: number | null = observed.deletionSequence;
         if (sequence !== null) OrganizationDeletion.check(sequence);
+        if (!this.snapshot.runsStopped) return ['kept', this];
         return [
           'fenced',
           new OrganizationDeletion({
             ...this.snapshot,
-            runsStopped: true,
             finalDeletionObserved: true,
             finalDeletionSequence: sequence,
           }),

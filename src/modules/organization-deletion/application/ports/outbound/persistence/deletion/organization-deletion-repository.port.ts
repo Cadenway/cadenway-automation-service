@@ -35,10 +35,21 @@ export interface OrganizationDeletionRepository {
   listDueErasures(limit: number): Promise<readonly string[]>;
 
   /**
-   * Lists up to `limit` organizations whose runs are stopped, without tombstone nor terminal fence,
-   * with or without a recorded `deleteAt`, by ascending organization after `after` (`null` for the
-   * first). Needs a system transaction: it spans organizations.
+   * Records that the pending-deletion export of the reconciliation identified by `scanStartedAt`
+   * listed these organizations, whose rows `lock` created. Needs a system transaction.
    */
-  listOpenStops(after: string | null, limit: number): Promise<readonly string[]>;
+  markListed(organizationIds: readonly string[], scanStartedAt: Date): Promise<void>;
+
+  /**
+   * Lists up to `limit` organizations whose runs are stopped, without tombstone nor terminal fence,
+   * that the pending-deletion export of the reconciliation identified by `scanStartedAt` did not
+   * list, by ascending organization after `after` (`null` for the first). Needs a system
+   * transaction: it spans organizations.
+   */
+  listOpenStops(
+    scanStartedAt: Date,
+    after: string | null,
+    limit: number,
+  ): Promise<readonly string[]>;
   // #endregion
 }

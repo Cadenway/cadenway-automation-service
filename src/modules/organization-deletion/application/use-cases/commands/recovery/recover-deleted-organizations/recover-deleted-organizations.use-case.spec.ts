@@ -43,7 +43,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c1',
       fullScanStartedAt: null,
       lastFullScanAt: now,
-      reconciliationDue: true,
     });
     expect(memory.transactions).toEqual(['system-read', 'system', 'system']);
   });
@@ -54,7 +53,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c1',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
-      reconciliationDue: false,
     };
     const [, deleted] = OrganizationDeletion.initial(atelierNord).delete(6, deletedAt);
     memory.states.set(atelierNord, deleted.finishErasure(deletedAt).snapshot);
@@ -72,7 +70,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c1',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
-      reconciliationDue: false,
     });
   });
 
@@ -82,7 +79,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c9',
       fullScanStartedAt: null,
       lastFullScanAt: twoDaysAgo,
-      reconciliationDue: false,
     };
     const { adapter, page } = source({
       first: { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
@@ -96,7 +92,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: null,
       fullScanStartedAt: null,
       lastFullScanAt: now,
-      reconciliationDue: true,
     });
   });
 
@@ -106,7 +101,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c5',
       fullScanStartedAt: hourAgo,
       lastFullScanAt: twoDaysAgo,
-      reconciliationDue: false,
     };
     const { adapter, page } = source({
       c5: { items: [], nextCursor: 'c6' },
@@ -120,7 +114,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'c6',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
-      reconciliationDue: true,
     });
   });
 
@@ -130,7 +123,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: 'stale',
       fullScanStartedAt: null,
       lastFullScanAt: hourAgo,
-      reconciliationDue: false,
     };
     const { adapter, page } = source({
       stale: 'rejected',
@@ -145,7 +137,6 @@ describe('RecoverDeletedOrganizations', () => {
       cursor: null,
       fullScanStartedAt: null,
       lastFullScanAt: now,
-      reconciliationDue: true,
     });
   });
 
@@ -162,21 +153,41 @@ describe('RecoverDeletedOrganizations', () => {
     expect(memory.position).toBeNull();
   });
 
-  it('keeps a reconciliation of the stops due until it completes, across runs between full scans', async () => {
+  it('makes a reconciliation of the stops due when a full scan finishes, and only then', async () => {
     const memory = deletionMemory();
-    memory.position = {
-      cursor: 'c1',
-      fullScanStartedAt: null,
-      lastFullScanAt: hourAgo,
-      reconciliationDue: true,
-    };
-    const { adapter } = source({ c1: { items: [], nextCursor: null } });
+    memory.position = { cursor: 'c5', fullScanStartedAt: hourAgo, lastFullScanAt: twoDaysAgo };
+    const { adapter } = source({
+      c5: { items: [], nextCursor: 'c6' },
+      c6: { items: [], nextCursor: null },
+    });
+    const recover = new RecoverDeletedOrganizations(memory.work, adapter, () => now);
+
+    await recover.execute();
+    expect(memory.reconciliation).toEqual({
+      scanStartedAt: hourAgo,
+      cursor: null,
+      exported: false,
+    });
+
+    memory.reconciliation = { scanStartedAt: hourAgo, cursor: 'p3', exported: false };
+    await recover.execute();
+    expect(memory.reconciliation).toEqual({
+      scanStartedAt: hourAgo,
+      cursor: 'p3',
+      exported: false,
+    });
+  });
+
+  it('replaces a due reconciliation with the one of a newer full scan, from the first page', async () => {
+    const memory = deletionMemory();
+    memory.position = { cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: twoDaysAgo };
+    memory.reconciliation = { scanStartedAt: twoDaysAgo, cursor: 'p3', exported: true };
+    const { adapter } = source({ first: { items: [], nextCursor: null } });
 
     await new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute();
 
-    expect(memory.position).toMatchObject({ cursor: 'c1', reconciliationDue: true });
+    expect(memory.reconciliation).toEqual({ scanStartedAt: now, cursor: null, exported: false });
   });
-
   it('stops after twenty pages and reads no page once its signal aborted', async () => {
     const memory = deletionMemory();
     const page = vi.fn((cursor: string | null): Promise<DeletedOrganizationsRead> =>

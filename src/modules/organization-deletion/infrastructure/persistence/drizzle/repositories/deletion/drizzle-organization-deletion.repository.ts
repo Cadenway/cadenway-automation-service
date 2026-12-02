@@ -1,5 +1,5 @@
 import type { TransactionDatabase } from '@cadenway/nest-common/database';
-import { and, asc, eq, gt, isNotNull, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 
 import type { OrganizationDeletionRepository } from '../../../../../application/ports/outbound/persistence/deletion/organization-deletion-repository.port.js';
@@ -165,8 +165,21 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
     return written.length === 1;
   }
 
+  /** Marks the organizations listed by the export of the reconciliation. */
+  public async markListed(organizationIds: readonly string[], scanStartedAt: Date): Promise<void> {
+    if (organizationIds.length === 0) return;
+    await this.db
+      .update(organizationDeletions)
+      .set({ pendingListedScanAt: scanStartedAt })
+      .where(inArray(organizationDeletions.organizationId, [...organizationIds]));
+  }
+
   /** Reads the open stops through `organization_deletions_open_stop_idx`. */
-  public async listOpenStops(after: string | null, limit: number): Promise<readonly string[]> {
+  public async listOpenStops(
+    scanStartedAt: Date,
+    after: string | null,
+    limit: number,
+  ): Promise<readonly string[]> {
     const rows = await this.db
       .select({ organizationId: organizationDeletions.organizationId })
       .from(organizationDeletions)
@@ -175,6 +188,10 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
           eq(organizationDeletions.runsStopped, true),
           isNull(organizationDeletions.deletedAt),
           eq(organizationDeletions.finalDeletionObserved, false),
+          or(
+            isNull(organizationDeletions.pendingListedScanAt),
+            ne(organizationDeletions.pendingListedScanAt, scanStartedAt),
+          ),
           after === null ? undefined : gt(organizationDeletions.organizationId, after),
         ),
       )

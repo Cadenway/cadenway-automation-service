@@ -1,9 +1,9 @@
 import type { OrganizationDeletion } from '../../../../../domain/aggregates/deletion/organization-deletion.aggregate.js';
 import type { OrganizationDeletionOutcome } from '../../../../../domain/value-objects/deletion/organization-deletion-outcome.value-object.js';
 import type { OrganizationDeletionReconciliation } from '../../../../../domain/value-objects/deletion/organization-deletion-reconciliation.value-object.js';
-import type { DeletionRecoveryPosition } from '../../../../models/recovery/deletion-recovery-position.model.js';
 import type { OrganizationDeletionStates } from '../../../../models/recovery/organization-deletion-states.model.js';
 import type { PendingOrganizationDeletionPage } from '../../../../models/recovery/pending-organization-deletion-page.model.js';
+import type { StopReconciliationPosition } from '../../../../models/recovery/stop-reconciliation-position.model.js';
 import type { OrganizationDeletionStore } from '../../../../models/transactions/organization-deletion-store.model.js';
 import type { OrganizationDeletionStatesSource } from '../../../../ports/outbound/organizations/recovery/organization-deletion-states-source.port.js';
 import type { OrganizationDeletionUnitOfWork } from '../../../../ports/outbound/transactions/deletion/organization-deletion-unit-of-work.port.js';
@@ -23,12 +23,12 @@ const LOOKUP_BATCH: number = 100;
  * Constant MAX_PENDING_PAGES
  *
  * @description
- * Pages of the pending export one reconciliation reads at most (100 deletions each); an export that
- * has not ended by then counts as unavailable, so no stop is released without a complete export.
+ * Pages of the pending-deletion export one run reads at most (100 deletions each), so a run stays
+ * well within the expiry of its job; the next run goes on from the stored cursor.
  *
  * @type {number}
  */
-const MAX_PENDING_PAGES: number = 1_000;
+const MAX_PENDING_PAGES: number = 10;
 
 /** The counts of a run, filled as each transaction commits. */
 interface Tally {
@@ -47,28 +47,35 @@ interface Tally {
   // #endregion
 }
 
+/** Where a step left the reconciliation of this run. */
+type Progress = 'done' | 'in-progress' | 'superseded' | 'unavailable';
+
 /**
  * Class ReconcileOrganizationDeletionStops
  *
  * @description
  * Reconciles the stops of the runs with organization-service ("Reconciliation of the stops" of
- * `asyncapi/organization-service.yaml`), once per finished full scan of the tombstone export
- * (`DeletionRecoveryPosition.reconciliationDue`), so only after a complete pass over the tombstones,
- * the consumers of the deletion events being subscribed since the start:
+ * `asyncapi/organization-service.yaml`), once per finished full scan of the tombstone export, which
+ * makes a reconciliation due (`StopReconciliationPosition`), so only after a complete pass over the
+ * tombstones, the consumers of the deletion events being subscribed since the start:
  *
  * 1. pages `GET /internal/v1/pending-organization-deletions` to `nextCursor: null` and applies each
  *    listed scheduling as a missed `organization.deletion-scheduled.v1`
- *    (`OrganizationDeletion.schedule`), one system transaction per page;
- * 2. only after a complete export, confirms each open stop the export did not list (runs stopped,
- *    no tombstone nor terminal fence, with or without a recorded `deleteAt`) with
- *    `POST /internal/v1/organization-deletion-states/lookup`, 100 per call, and applies each answer
- *    in a system transaction of its own (`OrganizationDeletion.reconcile`), against the state locked
- *    then and with a conditional update on its sequence, so an event applied meanwhile wins.
+ *    (`OrganizationDeletion.schedule`), in one system transaction per page that also marks the
+ *    organizations listed and stores the next cursor, at most 10 pages per run: the next run goes on
+ *    from the stored cursor;
+ * 2. only once that export reached its end, confirms each open stop it did not list (runs stopped,
+ *    no tombstone nor terminal fence) with `POST /internal/v1/organization-deletion-states/lookup`,
+ *    100 per call, and applies each answer in a system transaction of its own
+ *    (`OrganizationDeletion.reconcile`), against the state locked then and with a conditional update
+ *    on its sequence, so an event applied meanwhile wins.
  *
  * Each read runs outside any transaction. A failed read, a `404` or a `503` included, ends the run
- * with `unavailable`: the remaining stops stay as they are, and the reconciliation stays due and
- * starts again from step 1 at the next run. Applying the state only, it sends nothing. Idempotent:
- * a repeated answer finds its sequence applied, its fence recorded or its stop released.
+ * with `unavailable`: the remaining stops stay as they are and the reconciliation stays due where it
+ * stood. Every write of its progress, and its end, is conditional on the scan that made it due, so
+ * an overlapping run that finished a newer scan is never overwritten (`superseded`). Applying the
+ * state only, it sends nothing. Idempotent: a repeated answer finds its sequence applied, its fence
+ * recorded or its stop released.
  */
 export class ReconcileOrganizationDeletionStops {
   // #region Constructor
@@ -80,83 +87,98 @@ export class ReconcileOrganizationDeletionStops {
   // #endregion
 
   // #region Methods
-  /** Runs both steps when due, and clears the due mark once they complete. */
+  /** Goes on with the reconciliation due, if any, and clears it once both steps complete. */
   public async execute(signal?: AbortSignal): Promise<ReconcileOrganizationDeletionStopsOutput> {
     const tally: Tally = { scheduled: 0, released: 0, fenced: 0, unknown: [] };
-    const position: DeletionRecoveryPosition | null = await this.work.inSystem(
-      (store: OrganizationDeletionStore) => store.recovery.read(),
+    const due: StopReconciliationPosition | null = await this.work.inSystem(
+      (store: OrganizationDeletionStore) => store.recovery.readReconciliation(),
       true,
     );
-    if (position?.reconciliationDue !== true) return { outcome: 'not-due', ...tally };
-    const listed: ReadonlySet<string> | null = await this.applyPendingDeletions(tally, signal);
-    if (listed === null || !(await this.confirmStops(listed, tally, signal))) {
-      return { outcome: 'unavailable', ...tally };
-    }
-    await this.work.inSystem(async (store: OrganizationDeletionStore) => {
-      const current: DeletionRecoveryPosition | null = await store.recovery.read();
-      if (current !== null) await store.recovery.save({ ...current, reconciliationDue: false });
-    }, false);
-    return { outcome: 'complete', ...tally };
+    if (due === null) return { outcome: 'not-due', ...tally };
+    const exported: Progress = due.exported
+      ? 'done'
+      : await this.applyPendingDeletions(due, tally, signal);
+    if (exported !== 'done') return { outcome: exported, ...tally };
+    const confirmed: Progress = await this.confirmStops(due.scanStartedAt, tally, signal);
+    if (confirmed !== 'done') return { outcome: confirmed, ...tally };
+    const finished: boolean = await this.work.inSystem(
+      (store: OrganizationDeletionStore) => store.recovery.finishReconciliation(due.scanStartedAt),
+      false,
+    );
+    return { outcome: finished ? 'complete' : 'superseded', ...tally };
   }
 
   /**
-   * Step 1: pages the pending export to its end and applies each listed scheduling. Resolves the
-   * organizations listed, or `null` when the export could not be read to its end.
+   * Step 1: pages the pending-deletion export from the stored cursor, applying each listed
+   * scheduling, until its end or the page bound of the run.
    */
   private async applyPendingDeletions(
+    due: StopReconciliationPosition,
     tally: Tally,
     signal: AbortSignal | undefined,
-  ): Promise<ReadonlySet<string> | null> {
-    const listed: Set<string> = new Set<string>();
-    let cursor: string | null = null;
+  ): Promise<Progress> {
+    let cursor: string | null = due.cursor;
     for (let pages: number = 0; pages < MAX_PENDING_PAGES; pages += 1) {
       signal?.throwIfAborted();
       const page: PendingOrganizationDeletionPage | null =
         await ReconcileOrganizationDeletionStops.settle(this.states.pendingPage(cursor));
-      if (page === null) return null;
-      tally.scheduled += await this.work.inSystem(async (store: OrganizationDeletionStore) => {
-        let applied: number = 0;
-        for (const item of page.items) {
-          const held: OrganizationDeletion = await store.deletions.lock(item.organizationId);
-          const [outcome, next]: readonly [OrganizationDeletionOutcome, OrganizationDeletion] =
-            held.schedule(item.deletionSequence, item.deleteAt);
-          if (outcome === 'applied') {
-            await store.deletions.save(next);
-            applied += 1;
+      if (page === null) return 'unavailable';
+      const next: StopReconciliationPosition = {
+        scanStartedAt: due.scanStartedAt,
+        cursor: page.nextCursor,
+        exported: page.nextCursor === null,
+      };
+      const current: boolean = await this.work.inSystem(
+        async (store: OrganizationDeletionStore) => {
+          for (const item of page.items) {
+            const held: OrganizationDeletion = await store.deletions.lock(item.organizationId);
+            const [outcome, scheduled]: readonly [
+              OrganizationDeletionOutcome,
+              OrganizationDeletion,
+            ] = held.schedule(item.deletionSequence, item.deleteAt);
+            if (outcome === 'applied') {
+              await store.deletions.save(scheduled);
+              tally.scheduled += 1;
+            }
           }
-        }
-        return applied;
-      }, false);
-      for (const item of page.items) listed.add(item.organizationId);
-      if (page.nextCursor === null) return listed;
-      cursor = page.nextCursor;
+          await store.deletions.markListed(
+            page.items.map((item) => item.organizationId),
+            due.scanStartedAt,
+          );
+          return store.recovery.advanceReconciliation(next);
+        },
+        false,
+      );
+      if (!current) return 'superseded';
+      if (next.exported) return 'done';
+      cursor = next.cursor;
     }
-    return null;
+    return 'in-progress';
   }
 
   /**
    * Step 2: confirms each open stop the export did not list, batch by batch in organization order.
-   * Resolves `false` at the first lookup that fails.
+   * Ends `unavailable` at the first lookup that fails.
    */
   private async confirmStops(
-    listed: ReadonlySet<string>,
+    scanStartedAt: Date,
     tally: Tally,
     signal: AbortSignal | undefined,
-  ): Promise<boolean> {
+  ): Promise<Progress> {
     let after: string | null = null;
     for (;;) {
       signal?.throwIfAborted();
       const from: string | null = after;
       const stops: readonly string[] = await this.work.inSystem(
-        (store: OrganizationDeletionStore) => store.deletions.listOpenStops(from, LOOKUP_BATCH),
+        (store: OrganizationDeletionStore) =>
+          store.deletions.listOpenStops(scanStartedAt, from, LOOKUP_BATCH),
         true,
       );
       const last: string | undefined = stops.at(-1);
-      if (last === undefined) return true;
+      if (last === undefined) return 'done';
       after = last;
-      const unlisted: readonly string[] = stops.filter((id: string) => !listed.has(id));
-      if (unlisted.length > 0 && !(await this.confirmBatch(unlisted, tally))) return false;
-      if (stops.length < LOOKUP_BATCH) return true;
+      if (!(await this.confirmBatch(stops, tally))) return 'unavailable';
+      if (stops.length < LOOKUP_BATCH) return 'done';
     }
   }
 
