@@ -1,6 +1,7 @@
 import type { AutomationRule } from '../../../../../domain/aggregates/rules/automation-rule.aggregate.js';
 import type { AutomationRunClaim } from '../../../../models/runs/automation-run-claim.model.js';
 import type { AutomationRunSkipReason } from '../../../../models/runs/automation-run-skip-reason.model.js';
+import type { AutomationRunSkipResult } from '../../../../models/runs/automation-run-skip-result.model.js';
 import type { AutomationRun } from '../../../../models/runs/automation-run.model.js';
 import type { AutomationRunReservation } from '../../../../models/runs/automation-run-reservation.model.js';
 
@@ -40,8 +41,15 @@ export interface AutomationRunsTransaction {
    */
   readonly release: (claim: AutomationRunClaim) => Promise<boolean>;
 
-  /** Records the final skip outcome with its reason and releases the lease. */
-  readonly skip: (claim: AutomationRunClaim, reason: AutomationRunSkipReason) => Promise<boolean>;
+  /**
+   * Records the final skip outcome with its reason and releases the lease, only while the database
+   * clock is before `notAfter`, the end of the month the quota status described.
+   */
+  readonly skip: (
+    claim: AutomationRunClaim,
+    reason: AutomationRunSkipReason,
+    notAfter: Date,
+  ) => Promise<AutomationRunSkipResult>;
 
   /** Records the final action outcome and releases the lease. */
   readonly settle: (

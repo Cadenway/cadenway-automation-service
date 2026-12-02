@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AutomationRule } from '../../../../../domain/aggregates/rules/automation-rule.aggregate.js';
 import type { AutomationRunClaim } from '../../../../models/runs/automation-run-claim.model.js';
 import type { AutomationRun } from '../../../../models/runs/automation-run.model.js';
+import type { AutomationRunsQuotaStatus } from '../../../../models/runs/automation-runs-quota-status.model.js';
 import type { AutomationActionExecutor } from '../../../../ports/outbound/actions/runs/automation-action-executor.port.js';
 import type { AutomationRunsQuota } from '../../../../ports/outbound/quotas/runs/automation-runs-quota.port.js';
 import type { AutomationRunSkips } from '../../../../ports/outbound/telemetry/runs/automation-run-skips.port.js';
@@ -72,7 +73,7 @@ function setup(): {
     }),
     decideExecution: vi.fn().mockResolvedValue(true),
     release: vi.fn().mockResolvedValue(true),
-    skip: vi.fn().mockResolvedValue(true),
+    skip: vi.fn().mockResolvedValue('skipped'),
     settle: vi.fn().mockResolvedValue(true),
     appendExecuted: vi.fn().mockResolvedValue(undefined),
   };
@@ -86,12 +87,18 @@ function setup(): {
   return { transaction, work, actions };
 }
 
-function quota(status: Awaited<ReturnType<AutomationRunsQuota['status']>>): {
+const periodEnd = new Date('2027-01-01T00:00:00Z');
+
+function statusOf(kind: AutomationRunsQuotaStatus['kind']): AutomationRunsQuotaStatus {
+  return kind === 'exceeded' ? { kind, periodEnd } : { kind };
+}
+
+function quota(kind: AutomationRunsQuotaStatus['kind']): {
   readonly enforcement: { readonly quota: AutomationRunsQuota; readonly skips: AutomationRunSkips };
 } {
   return {
     enforcement: {
-      quota: { status: vi.fn().mockResolvedValue(status) },
+      quota: { status: vi.fn().mockResolvedValue(statusOf(kind)) },
       skips: { recorded: vi.fn() },
     },
   };
@@ -490,10 +497,15 @@ describe('ExecuteAutomationRule', () => {
       expect(transaction.reserve).toHaveBeenCalledWith(
         expect.objectContaining({ executionDecided: false }),
       );
-      expect(enforcement.quota.status).toHaveBeenCalledExactlyOnceWith(organizationId, undefined);
+      expect(enforcement.quota.status).toHaveBeenCalledExactlyOnceWith(
+        organizationId,
+        undefined,
+        false,
+      );
       expect(transaction.skip).toHaveBeenCalledExactlyOnceWith(
         claimOf(undecided),
         'quota.automation-runs-exceeded',
+        periodEnd,
       );
       expect(enforcement.skips.recorded).toHaveBeenCalledExactlyOnceWith(
         undecided,
@@ -505,11 +517,100 @@ describe('ExecuteAutomationRule', () => {
       expect(transaction.appendExecuted).not.toHaveBeenCalled();
     });
 
+    it('does not skip when the month ends between the read and the write, and reads again', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('available');
+      vi.mocked(enforcement.quota.status)
+        .mockResolvedValueOnce(statusOf('exceeded'))
+        .mockResolvedValueOnce(statusOf('available'));
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      vi.mocked(transaction.skip).mockResolvedValue('period-ended');
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+      expect(enforcement.quota.status).toHaveBeenNthCalledWith(2, organizationId, undefined, true);
+      expect(transaction.skip).toHaveBeenCalledOnce();
+      expect(enforcement.skips.recorded).not.toHaveBeenCalled();
+      expect(transaction.decideExecution).toHaveBeenCalledOnce();
+    });
+
+    it('skips with the new month when the second read is still exceeded', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      const february = new Date('2027-02-01T00:00:00Z');
+      vi.mocked(enforcement.quota.status)
+        .mockResolvedValueOnce(statusOf('exceeded'))
+        .mockResolvedValueOnce({ kind: 'exceeded', periodEnd: february });
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      vi.mocked(transaction.skip)
+        .mockResolvedValueOnce('period-ended')
+        .mockResolvedValueOnce('skipped');
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'skipped', runId });
+      expect(transaction.skip).toHaveBeenLastCalledWith(
+        claimOf(undecided),
+        'quota.automation-runs-exceeded',
+        february,
+      );
+      expect(actions.execute).not.toHaveBeenCalled();
+    });
+
+    it('fails open when the month has ended for both reads', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      vi.mocked(transaction.skip).mockResolvedValue('period-ended');
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+      expect(transaction.skip).toHaveBeenCalledTimes(2);
+      expect(actions.execute).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['the decision', 'decideExecution'],
+      ['the skip', 'skip'],
+      ['the settlement', 'settle'],
+    ] as const)('releases its claim when %s fails', async (_label, step) => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota(step === 'skip' ? 'exceeded' : 'available');
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      vi.mocked(transaction[step]).mockRejectedValueOnce(new Error('database unavailable'));
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).rejects.toThrow('database unavailable');
+      expect(transaction.release).toHaveBeenCalledExactlyOnceWith(claimOf(undecided));
+    });
     it('records nothing when its lease is taken over before the skip commits', async () => {
       const { transaction, work, actions } = setup();
       const { enforcement } = quota('exceeded');
       vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
-      vi.mocked(transaction.skip).mockResolvedValue(false);
+      vi.mocked(transaction.skip).mockResolvedValue('not-held');
       const command = new ExecuteAutomationRule(
         work,
         actions,

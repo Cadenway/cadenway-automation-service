@@ -1,5 +1,5 @@
 {
-  "id": "38a166dc-0989-49e0-8116-7c067cc8d805",
+  "id": "6476b33a-e52a-4acf-bf07-d7f5c2ca7544",
   "prevId": "26694506-8c68-4ae0-a8c0-92ddbe1b067d",
   "version": "7",
   "dialect": "postgresql",
@@ -355,7 +355,7 @@
         },
         "automation_runs_skip_reason_check": {
           "name": "automation_runs_skip_reason_check",
-          "value": "(\"automation_runs\".\"status\" = 'skipped') = (\"automation_runs\".\"skip_reason\" is not null)"
+          "value": "(\"automation_runs\".\"status\" = 'skipped') = (\"automation_runs\".\"skip_reason\" is not null) and (\"automation_runs\".\"skip_reason\" is null or \"automation_runs\".\"skip_reason\" in ('quota.automation-runs-exceeded', 'trigger-expired'))"
         },
         "automation_runs_lease_check": {
           "name": "automation_runs_lease_check",

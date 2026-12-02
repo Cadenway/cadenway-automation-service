@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
@@ -408,6 +409,81 @@ describe('automation-service wiring', () => {
     );
   });
 
+  it('closes only expired undecided claims with the documented rollback step', async () => {
+    const runbook = readFileSync(
+      new URL('../src/modules/automations/MODULE.md', import.meta.url),
+      'utf8',
+    );
+    const step = (marker: string): string => {
+      const block = new RegExp(`<!-- ${marker} -->\\s*\`\`\`sql\\n([\\s\\S]*?)\`\`\``, 'u').exec(
+        runbook,
+      )?.[1];
+      if (block === undefined) throw new Error(`The rollback step "${marker}" is missing.`);
+      return block;
+    };
+    const organizationId = '01938f6e-0000-7000-8000-000000000091';
+    const rows = {
+      expired: '01938f6e-0000-7000-8000-000000000092',
+      leased: '01938f6e-0000-7000-8000-000000000093',
+      recent: '01938f6e-0000-7000-8000-000000000094',
+      decided: '01938f6e-0000-7000-8000-000000000095',
+      applied: '01938f6e-0000-7000-8000-000000000096',
+    } as const;
+    const seeds: readonly (readonly [string, string, boolean, string, string | null])[] = [
+      [rows.expired, 'pending', false, '2 hours', null],
+      [rows.leased, 'pending', false, '2 hours', '1 minute'],
+      [rows.recent, 'pending', false, '10 minutes', null],
+      [rows.decided, 'pending', true, '2 hours', null],
+      [rows.applied, 'applied', true, '2 hours', null],
+    ];
+    const client = await migrator.connect();
+    try {
+      await client.query('begin');
+      await client.query("set local app.system_access = 'on'");
+      for (const [id, status, decided, age, lease] of seeds) {
+        await client.query(
+          `insert into automation_runs (organization_id, id, rule_id, rule_author_user_id,
+             source_event_id, task_key, action, status, execution_decided, lease_token,
+             lease_expires_at, created_at, executed_at)
+           values ($1, $2, $2, $2, $2, 'CAD-482', '{"type":"priority","priority":"high"}', $3, $4,
+             case when $6::interval is null then null else gen_random_uuid() end,
+             now() + $6::interval, now() - $5::interval,
+             case when $3 = 'applied' then now() end)`,
+          [organizationId, id, status, decided, age, lease],
+        );
+      }
+      await client.query('commit');
+
+      await client.query(step('rollback: close expired undecided claims'));
+      const counted = (await client.query(
+        step('rollback: count undecided claims'),
+      )) as unknown as readonly pg.QueryResult<{ count: string }>[];
+      expect(counted.find((result) => result.command === 'SELECT')?.rows).toEqual([{ count: '2' }]);
+
+      await client.query('begin');
+      await client.query("set local app.system_access = 'on'");
+      const after = await client.query<{
+        id: string;
+        status: string;
+        skip_reason: string | null;
+        leased: boolean;
+      }>(
+        `select id, status, skip_reason, lease_token is not null as leased from automation_runs
+          where organization_id = $1 order by id`,
+        [organizationId],
+      );
+      await client.query('commit');
+      expect(after.rows).toEqual([
+        { id: rows.expired, status: 'skipped', skip_reason: 'trigger-expired', leased: false },
+        { id: rows.leased, status: 'pending', skip_reason: null, leased: true },
+        { id: rows.recent, status: 'pending', skip_reason: null, leased: false },
+        { id: rows.decided, status: 'pending', skip_reason: null, leased: false },
+        { id: rows.applied, status: 'applied', skip_reason: null, leased: false },
+      ]);
+    } finally {
+      client.release();
+    }
+  });
   it('serializes create and re-enable at the same enabled rule capacity', async () => {
     const organizationId = '01938f6e-0000-7000-8000-000000000082';
     const disabledRuleId = '01938f6e-0000-7000-8000-000000000083';

@@ -41,7 +41,7 @@ export const automationRuns = pgTable(
     executionDecided: boolean('execution_decided').notNull().default(true),
     leaseToken: uuid('lease_token'),
     leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true, precision: 3 }),
-    skipReason: text('skip_reason').$type<'quota.automation-runs-exceeded'>(),
+    skipReason: text('skip_reason').$type<'quota.automation-runs-exceeded' | 'trigger-expired'>(),
     createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     executedAt: timestamp('executed_at', { withTimezone: true, precision: 3 }),
@@ -63,7 +63,7 @@ export const automationRuns = pgTable(
     ),
     check(
       'automation_runs_skip_reason_check',
-      sql`(${table.status} = 'skipped') = (${table.skipReason} is not null)`,
+      sql`(${table.status} = 'skipped') = (${table.skipReason} is not null) and (${table.skipReason} is null or ${table.skipReason} in ('quota.automation-runs-exceeded', 'trigger-expired'))`,
     ),
     check(
       'automation_runs_lease_check',

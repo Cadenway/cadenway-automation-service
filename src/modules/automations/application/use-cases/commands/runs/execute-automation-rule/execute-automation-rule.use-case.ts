@@ -84,40 +84,48 @@ export class ExecuteAutomationRule {
       return { status: run.status, runId: run.id };
     }
     const { claim } = result;
+    try {
+      return await this.decideAndCarryOut(input.organizationId, claim, signal);
+    } catch (error) {
+      await this.release(input.organizationId, claim);
+      throw error;
+    }
+  }
 
+  /** Makes or resumes the claimant's decision and commits the outcome under the claim. */
+  private async decideAndCarryOut(
+    organizationId: string,
+    claim: AutomationRunClaim,
+    signal?: AbortSignal,
+  ): Promise<ExecuteAutomationRuleOutput> {
+    const { run } = claim;
     const ageMs = this.now().getTime() - run.createdAt.getTime();
     if (!Number.isFinite(ageMs) || ageMs < -allowedClockSkewMs || ageMs >= retryWindowMs) {
       throw new Error('Automation action is outside its downstream retry window.');
     }
     if (!run.executionDecided) {
-      if ((await this.quotaStatus(input.organizationId, signal)) === 'exceeded') {
-        return this.skip(input.organizationId, claim);
-      }
-      const decided = await this.work.run(input.organizationId, (transaction) =>
+      const skipped = await this.skipWhileExceeded(organizationId, claim, signal);
+      if (skipped !== null) return skipped;
+      const decided = await this.work.run(organizationId, (transaction) =>
         transaction.decideExecution(claim),
       );
       if (!decided) throw claimedElsewhere();
     }
     signal?.throwIfAborted();
-    let disposition: 'applied' | 'no_op';
-    try {
-      disposition = await this.actions.execute(run, signal);
-    } catch (error) {
-      await this.release(input.organizationId, claim);
-      throw error;
-    }
-    return this.finish(input.organizationId, claim, disposition);
+    const disposition = await this.actions.execute(run, signal);
+    return this.finish(organizationId, claim, disposition);
   }
 
   /**
-   * Gives up the lease after a failed or uncertain action so that the retry claims it at once and
-   * resends the same execution identity. A failed release leaves the lease to expire.
+   * Gives up the lease after any failure following the claim (decision, skip, action or
+   * settlement) so that the retry claims it at once and resends the same execution identity. The
+   * update is fenced by the lease token. A failed release leaves the lease to expire.
    */
   private async release(organizationId: string, claim: AutomationRunClaim): Promise<void> {
     try {
       await this.work.run(organizationId, (transaction) => transaction.release(claim));
     } catch {
-      // The original action failure is the one the delivery reports.
+      // The original failure is the one the delivery reports.
     }
   }
 
@@ -160,33 +168,48 @@ export class ExecuteAutomationRule {
       : { kind: 'held' };
   }
 
-  /** Reads the allowance only when enforced and fails open for any failure but cancellation. */
-  private async quotaStatus(
+  /**
+   * Skips while Billing reports the allowance as used up for a month that has not ended by the
+   * database clock. When the month ends between the read and the skip, the status is read once
+   * more from Billing; a second answer that cannot decide either lets the execution run.
+   */
+  private async skipWhileExceeded(
     organizationId: string,
+    claim: AutomationRunClaim,
     signal?: AbortSignal,
+  ): Promise<ExecuteAutomationRuleOutput | null> {
+    const enforcement = this.enforcement;
+    if (enforcement === null) return null;
+    const reason = 'quota.automation-runs-exceeded';
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const status = await this.quotaStatus(enforcement, organizationId, signal, attempt > 1);
+      if (status.kind !== 'exceeded') return null;
+      const result = await this.work.run(organizationId, (transaction) =>
+        transaction.skip(claim, reason, status.periodEnd),
+      );
+      if (result === 'not-held') throw claimedElsewhere();
+      if (result === 'skipped') {
+        enforcement.skips.recorded(claim.run, reason);
+        return { status: 'skipped', runId: claim.run.id };
+      }
+    }
+    return null;
+  }
+
+  /** Reads the allowance and fails open for any failure but cancellation. */
+  private async quotaStatus(
+    enforcement: QuotaEnforcement,
+    organizationId: string,
+    signal: AbortSignal | undefined,
+    fresh: boolean,
   ): Promise<AutomationRunsQuotaStatus> {
-    if (this.enforcement === null) return 'available';
     try {
-      return await this.enforcement.quota.status(organizationId, signal);
+      return await enforcement.quota.status(organizationId, signal, fresh);
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof Error && error.name === 'AbortError') throw error;
-      return 'unavailable';
+      return { kind: 'unavailable' };
     }
-  }
-
-  /** Commits the skip under the claim; no action and no outbox event. */
-  private async skip(
-    organizationId: string,
-    claim: AutomationRunClaim,
-  ): Promise<ExecuteAutomationRuleOutput> {
-    const reason = 'quota.automation-runs-exceeded';
-    const skipped = await this.work.run(organizationId, (transaction) =>
-      transaction.skip(claim, reason),
-    );
-    if (!skipped) throw claimedElsewhere();
-    this.enforcement?.skips.recorded(claim.run, reason);
-    return { status: 'skipped', runId: claim.run.id };
   }
 
   /** Commits an applied outcome and its outbox event atomically after the remote call. */

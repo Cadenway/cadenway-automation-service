@@ -13,7 +13,8 @@ None.
 
 - `automation_rules` owns immutable conditions, actions and the account that created each rule.
 - `automation_runs` owns execution claims, action snapshots and recorded outcomes (applied, no-op or
-  skipped with its reason). Only applied runs appear in history.
+  skipped with its reason: `quota.automation-runs-exceeded`, or `trigger-expired` from the
+  rollback step below). Only applied runs appear in history.
 - `automation_trigger_budget` keeps the latest admission window for each tenant, without storing
   event, task or actor identifiers.
 
@@ -117,11 +118,14 @@ without an automatic replay.
   quota read or action. A recorded outcome (applied, no-op or skipped) is never claimed again and
   ends the delivery without an action. A live claim held by another delivery fails this one for
   redelivery. An expired claim is taken over. Only the lease holder records a decision or an
-  outcome, and a claimant whose lease was taken over commits nothing. A claimant whose action
-  call fails releases its lease, keeping the execution and its decision, so the retry claims it
-  at once.
+  outcome, and a claimant whose lease was taken over commits nothing. A claimant that fails
+  after its claim (decision, skip, action or settlement) releases its lease with a token-guarded
+  update, keeping the execution and its decision, so the retry claims it at once.
 - A quota status whose month has already ended when it arrives is read once more and never
-  decides alone; when the second answer is not current either, the execution runs.
+  decides alone; when the second answer is not current either, the execution runs. A skip is
+  recorded only while the database clock is before the end of the month the status described.
+  Otherwise the claimant, still holding its claim, reads Billing again once and decides again,
+  and runs the execution when that answer cannot decide either.
 - A claimant reads the quota only before it records the choice to execute. A later claimant of a
   decided execution resumes the action with the same idempotency key, without a quota read. A
   skipped execution never runs later, even after the month rolls over or the plan changes.
@@ -158,9 +162,31 @@ before the job completes.
   execution. An older release ignores leases and treats every pending row as authorized to
   execute, including a claim still waiting for its quota decision. Once
   `AUTOMATION_RUNS_QUOTA_ENFORCED` has been on, never roll back below this release while
-  undecided claims exist. First set the flag to false on every replica, then wait until the
-  query below, run as the migrator role, returns 0 before rolling back. Retry the dead-lettered
-  job of any remaining row with the flag off so that it is decided.
+  undecided claims exist. Run the SQL of steps 2 and 3 as the migrator role:
+  1. Set the flag to false on every replica. A retried job then decides and executes its claim.
+  2. Close the undecided claims that can no longer be retried. The job handler refuses a trigger
+     more than one hour after its source fact, and a claim is created after that fact, so a claim
+     created more than one hour ago whose lease is absent or expired is never decided again. This
+     step records it as `skipped` with the internal reason `trigger-expired`, without calling its
+     action and without an execution fact.
+  3. Count the undecided claims. Repeat steps 2 and 3 until the count is 0, then roll back.
+
+  <!-- rollback: close expired undecided claims -->
+
+  ```sql
+  begin;
+  set local app.system_access = 'on';
+  update automation_runs
+     set status = 'skipped', skip_reason = 'trigger-expired',
+         lease_token = null, lease_expires_at = null, updated_at = now()
+   where status = 'pending'
+     and not execution_decided
+     and created_at <= statement_timestamp() - interval '1 hour'
+     and (lease_expires_at is null or lease_expires_at <= statement_timestamp());
+  commit;
+  ```
+
+  <!-- rollback: count undecided claims -->
 
   ```sql
   begin;

@@ -157,7 +157,8 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
             .returning({ id: automationRuns.id });
           return rows.length === 1;
         },
-        skip: async (claim, reason) => {
+        skip: async (claim, reason, notAfter) => {
+          const undecided = and(heldBy(claim), eq(automationRuns.executionDecided, false));
           const rows = await scope.db
             .update(automationRuns)
             .set({
@@ -167,9 +168,17 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
               leaseExpiresAt: null,
               updatedAt: sql`now()`,
             })
-            .where(and(heldBy(claim), eq(automationRuns.executionDecided, false)))
+            .where(
+              and(undecided, sql`statement_timestamp() < ${notAfter.toISOString()}::timestamptz`),
+            )
             .returning({ id: automationRuns.id });
-          return rows.length === 1;
+          if (rows.length === 1) return 'skipped';
+          const held = await scope.db
+            .select({ id: automationRuns.id })
+            .from(automationRuns)
+            .where(undecided)
+            .limit(1);
+          return held.length === 1 ? 'period-ended' : 'not-held';
         },
         settle: async (claim, disposition) => {
           const rows = await scope.db

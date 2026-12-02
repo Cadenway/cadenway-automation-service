@@ -98,7 +98,7 @@ describe('BillingAutomationRunsQuota', () => {
   it('reads the status as the automation-service system actor for the claimed organization', async () => {
     const { quota, calls } = setup([() => status(true)]);
 
-    await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'exceeded' });
     expect(calls).toHaveLength(1);
     expect(calls[0]?.path).toBe('/internal/v1/billing/quota-status');
     const token = calls[0]?.authorization.replace(/^Bearer /u, '') ?? '';
@@ -109,17 +109,31 @@ describe('BillingAutomationRunsQuota', () => {
     });
   });
 
+  it('carries the end of the month with an exceeded status and reads again when asked fresh', async () => {
+    const { quota, calls } = setup([() => status(true), () => status(false)]);
+
+    await expect(quota.status(atelierNord)).resolves.toEqual({
+      kind: 'exceeded',
+      periodEnd: new Date(december.end),
+    });
+    await expect(quota.status(atelierNord, undefined, true)).resolves.toEqual({
+      kind: 'available',
+    });
+    expect(calls).toHaveLength(2);
+    await expect(quota.status(atelierNord)).resolves.toEqual({ kind: 'available' });
+    expect(calls).toHaveLength(2);
+  });
   it('keeps a status for its max-age per organization, then reads it again', async () => {
     const { quota, calls, clock } = setup([() => status(false), () => status(true)]);
 
-    await expect(quota.status(atelierNord)).resolves.toBe('available');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'available' });
     clock.now += 59_999;
-    await expect(quota.status(atelierNord)).resolves.toBe('available');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'available' });
     expect(calls).toHaveLength(1);
-    await expect(quota.status(otherOrganization)).resolves.toBe('exceeded');
+    await expect(quota.status(otherOrganization)).resolves.toMatchObject({ kind: 'exceeded' });
     expect(calls).toHaveLength(2);
     clock.now += 1;
-    await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'exceeded' });
     expect(calls).toHaveLength(3);
   });
 
@@ -147,9 +161,9 @@ describe('BillingAutomationRunsQuota', () => {
     ]);
     clock.now = Date.parse(december.end) - 10_000;
 
-    await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'exceeded' });
     clock.now = Date.parse(december.end);
-    await expect(quota.status(atelierNord)).resolves.toBe('available');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'available' });
     expect(calls).toHaveLength(2);
   });
 
@@ -165,7 +179,9 @@ describe('BillingAutomationRunsQuota', () => {
       expect(calls).toHaveLength(1);
     });
     release(status(true));
-    await expect(reads).resolves.toEqual(['exceeded', 'exceeded', 'exceeded']);
+    await expect(reads).resolves.toEqual(
+      [1, 2, 3].map(() => ({ kind: 'exceeded', periodEnd: new Date(december.end) })),
+    );
     expect(calls).toHaveLength(1);
   });
 
@@ -182,9 +198,9 @@ describe('BillingAutomationRunsQuota', () => {
     let recovered = false;
     const { quota } = setup([() => (recovered ? status(true) : failure())]);
 
-    await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'unavailable' });
     recovered = true;
-    await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+    await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'exceeded' });
   });
 
   describe('around midnight UTC on the first day of a month', () => {
@@ -198,9 +214,9 @@ describe('BillingAutomationRunsQuota', () => {
       ]);
       clock.now = justAfterMidnight;
 
-      await expect(quota.status(atelierNord)).resolves.toBe('available');
+      await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'available' });
       expect(calls).toHaveLength(2);
-      await expect(quota.status(atelierNord)).resolves.toBe('available');
+      await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'available' });
       expect(calls).toHaveLength(2);
     });
 
@@ -212,9 +228,9 @@ describe('BillingAutomationRunsQuota', () => {
       ]);
       clock.now = justAfterMidnight;
 
-      await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
+      await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'unavailable' });
       expect(calls).toHaveLength(2);
-      await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+      await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'exceeded' });
       expect(calls).toHaveLength(3);
     });
 
@@ -225,7 +241,7 @@ describe('BillingAutomationRunsQuota', () => {
       ]);
       clock.now = justAfterMidnight;
 
-      await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
+      await expect(quota.status(atelierNord)).resolves.toMatchObject({ kind: 'unavailable' });
     });
   });
 

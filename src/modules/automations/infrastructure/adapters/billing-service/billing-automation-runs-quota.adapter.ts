@@ -22,8 +22,8 @@ const unavailableReads = metrics
 
 interface CachedStatus {
   // #region Properties
-  /** Whether the monthly automation run allowance was used up. */
-  readonly exceeded: boolean;
+  /** The status as returned to callers. */
+  readonly status: AutomationRunsQuotaStatus;
 
   /** Epoch milliseconds after which the status is read again. */
   readonly expiresAt: number;
@@ -90,17 +90,19 @@ export class BillingAutomationRunsQuota implements AutomationRunsQuota {
   // #endregion
 
   // #region Methods
-  /** Returns the kept status or reads it once for all concurrent callers of the organization. */
+  /**
+   * Returns the kept status, unless `fresh` asks Billing again, or reads it once for all
+   * concurrent callers of the organization.
+   */
   public async status(
     organizationId: string,
     signal?: AbortSignal,
+    fresh = false,
   ): Promise<AutomationRunsQuotaStatus> {
     signal?.throwIfAborted();
     const key = organizationId.toLowerCase();
     const kept = this.statuses.get(key);
-    if (kept !== undefined && this.now() < kept.expiresAt) {
-      return kept.exceeded ? 'exceeded' : 'available';
-    }
+    if (!fresh && kept !== undefined && this.now() < kept.expiresAt) return kept.status;
     let read = this.reads.get(key);
     if (read === undefined) {
       read = this.read(key).finally(() => this.reads.delete(key));
@@ -135,14 +137,17 @@ export class BillingAutomationRunsQuota implements AutomationRunsQuota {
           readAt + keepMs(response.headers.get('Cache-Control')),
           periodEnd,
         );
-        this.keep(organizationId, { exceeded: automationRuns.exceeded, expiresAt });
-        return automationRuns.exceeded ? 'exceeded' : 'available';
+        const status: AutomationRunsQuotaStatus = automationRuns.exceeded
+          ? { kind: 'exceeded', periodEnd: new Date(periodEnd) }
+          : { kind: 'available' };
+        this.keep(organizationId, { status, expiresAt });
+        return status;
       }
       throw new Error('Billing returned the status of a month that has ended.');
     } catch {
       unavailableReads.add(1);
       this.logger.warn('Billing quota status unavailable; the automation run is not limited.');
-      return 'unavailable';
+      return { kind: 'unavailable' };
     }
   }
 
