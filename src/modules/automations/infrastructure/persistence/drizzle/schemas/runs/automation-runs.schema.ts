@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   check,
   index,
   jsonb,
@@ -14,7 +15,14 @@ import {
 
 import type { AutomationAction } from '../../../../../domain/value-objects/rules/automation-action.value-object.js';
 
-/** Durable, tenant-scoped execution intents and their applied-action history. */
+/**
+ * Durable, tenant-scoped execution claims, their recorded outcome and the applied-action history.
+ *
+ * One row per organization, rule and triggering event. A pending row is leased by the delivery
+ * that decides it; xecuted, 
+o_op and skipped rows are final and never claimed again.
+ * xecution_decided is false only while a claimant may still skip the execution for quota.
+ */
 export const automationRuns = pgTable(
   'automation_runs',
   {
@@ -27,7 +35,14 @@ export const automationRuns = pgTable(
     sourceEventId: uuid('source_event_id').notNull(),
     taskKey: text('task_key').notNull(),
     action: jsonb('action').$type<AutomationAction>().notNull(),
-    status: text('status').$type<'pending' | 'applied' | 'no_op'>().notNull().default('pending'),
+    status: text('status')
+      .$type<'pending' | 'applied' | 'no_op' | 'skipped'>()
+      .notNull()
+      .default('pending'),
+    executionDecided: boolean('execution_decided').notNull().default(true),
+    leaseToken: uuid('lease_token'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true, precision: 3 }),
+    skipReason: text('skip_reason').$type<'quota.automation-runs-exceeded'>(),
     createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     executedAt: timestamp('executed_at', { withTimezone: true, precision: 3 }),
@@ -43,7 +58,18 @@ export const automationRuns = pgTable(
       .on(table.organizationId, table.executedAt.desc(), table.id.desc())
       .where(sql`${table.status} = 'applied'`),
     check('automation_runs_action_object_check', sql`jsonb_typeof(${table.action}) = 'object'`),
-    check('automation_runs_status_check', sql`${table.status} in ('pending', 'applied', 'no_op')`),
+    check(
+      'automation_runs_status_check',
+      sql`${table.status} in ('pending', 'applied', 'no_op', 'skipped')`,
+    ),
+    check(
+      'automation_runs_skip_reason_check',
+      sql`(${table.status} = 'skipped') = (${table.skipReason} is not null)`,
+    ),
+    check(
+      'automation_runs_lease_check',
+      sql`(${table.leaseToken} is null) = (${table.leaseExpiresAt} is null)`,
+    ),
     check(
       'automation_runs_execution_time_check',
       sql`(${table.status} = 'applied') = (${table.executedAt} is not null)`,

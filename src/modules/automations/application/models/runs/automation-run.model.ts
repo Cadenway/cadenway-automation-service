@@ -24,8 +24,14 @@ export interface AutomationRun {
   /** Action captured at reservation time. */
   readonly action: AutomationAction;
 
-  /** Durable outcome of the action. */
-  readonly status: 'pending' | 'applied' | 'no_op';
+  /** Pending while claimed or undecided; any other status is the recorded, final outcome. */
+  readonly status: 'pending' | 'applied' | 'no_op' | 'skipped';
+
+  /**
+   * Whether the claimant has chosen to execute, so the action may already have reached its owner.
+   * A later claimant then resumes the action without reading the quota status again.
+   */
+  readonly executionDecided: boolean;
 
   /** Reservation time. */
   readonly createdAt: Date;

@@ -12,7 +12,8 @@ None.
 ## Owned tables
 
 - `automation_rules` owns immutable conditions, actions and the account that created each rule.
-- `automation_runs` owns execution identities and action snapshots. Only applied runs appear in history.
+- `automation_runs` owns execution claims, action snapshots and recorded outcomes (applied, no-op or
+  skipped with its reason). Only applied runs appear in history.
 - `automation_trigger_budget` keeps the latest admission window for each tenant, without storing
   event, task or actor identifiers.
 
@@ -42,7 +43,8 @@ return up to eight visible executions from that window.
 
 ## Events emitted
 
-The outbox emits `evt.automation.executed.v1` only for a successfully applied action. Its actor
+The outbox emits `evt.automation.executed.v1` only for a successfully applied action, never for a
+no-op or a skipped execution. Its actor
 has type `automation` and its ID is the rule ID. Consumers deduplicate deliveries by event ID.
 
 ## Events consumed
@@ -62,6 +64,16 @@ using only the Task transport. New notifications additionally need `NOTIFICATION
 Configure each owner's endpoint and issuer trust before admitting its actions. Keep the
 Notification URL during a pause to allow settlement of reserved notifications. These actions
 only enter history after an applied receipt. A suppressed in-app notification settles as a no-op.
+
+`AUTOMATION_RUNS_QUOTA_ENFORCED=true` makes the worker read `getBillingQuotaStatusInternal` at
+`BILLING_SERVICE_URL`, signed as the system actor `automation-service`, before deciding a new
+execution. It is off by default and needs Billing to trust the Automation public key. While
+`automationRuns.exceeded` is true the execution is skipped with the reason
+`quota.automation-runs-exceeded`, logged and counted by `automation.run.skipped`. A status is
+kept for 30 to 60 seconds per organization, never past its `period.end`, and concurrent reads
+share one call. When Billing cannot answer, the execution runs and
+`automation.quota.status.unavailable` counts the read. The run counter is a lower bound, so
+executions can run beyond the allowance.
 
 Creating or enabling a comment or notification rule returns `503 automation.unavailable` while
 these actions are disabled. The creation endpoint always creates an enabled rule and the patch
@@ -100,8 +112,17 @@ without an automatic replay.
 - Trigger work is limited to one concurrent job per organization across replicas. Each worker
   can process two jobs overall so a busy tenant group leaves capacity for another. Existing
   ungrouped jobs can use either slot until they finish or expire.
-- The tenant, rule and triggering event identify one execution across retries. Only applied
-  actions enter history and emit an execution fact. A no-op, skipped or failed action does not.
+- The tenant, rule and triggering event identify one execution and receive one decision across
+  retries and concurrent deliveries. A delivery claims that key with a 60-second lease before any
+  quota read or action. A recorded outcome (applied, no-op or skipped) is never claimed again and
+  ends the delivery without an action. A live claim held by another delivery fails this one for
+  redelivery. An expired claim is taken over. Only the lease holder records a decision or an
+  outcome, and a claimant whose lease was taken over commits nothing.
+- A claimant reads the quota only before it records the choice to execute. A later claimant of a
+  decided execution resumes the action with the same idempotency key, without a quota read. A
+  skipped execution never runs later, even after the month rolls over or the plan changes.
+- Only applied actions enter history and emit an execution fact. A no-op, skipped or failed
+  action does not.
 - A rule's delegation is recorded from the authenticated creator. The receiving service checks
   that this account still has the required authority before it applies an action.
 
@@ -113,10 +134,12 @@ actor-and-tenant-scoped idempotency when the caller supplies a key. Enablement a
 
 The broker deduplicator commits the event receipt and the initial fanout job together. A fanout
 job commits the action jobs and queue budget together. Occurrence keys use the source
-event ID plus the legacy page position or rule ID. An action worker reserves its execution identity in
-its own transaction and uses that identity as the downstream idempotency key. The downstream
+event ID plus the legacy page position or rule ID. An action worker claims its execution identity in
+its own transaction and uses that identity as the downstream idempotency key. When the quota is
+enforced, the skip, or the choice to execute, commits in a separate transaction under the claim. The downstream
 call runs outside PostgreSQL transactions. After the owner confirms it applied the action,
-Automation commits the successful execution and its outbox row together.
+Automation commits the successful execution and its outbox row together. Every outcome commits
+before the job completes.
 
 ## Decisions
 
@@ -124,5 +147,7 @@ Automation commits the successful execution and its outbox row together.
   commands to Task and Notification. It signs each call for the target service with the
   `automation` actor type and the lowercase rule UUID. The receiving service owns action authorization and
   its data writes.
+- Automation reads Billing's monthly allowance status as itself (`system` actor, organization
+  claim) through the generated client of the published contract, and fails open.
 - The gateway routes authorized reads. Task supplies current visibility for the public run
   history. Automation has no direct cross-service read path.

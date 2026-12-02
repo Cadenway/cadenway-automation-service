@@ -35,12 +35,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Verify the generated action clients
+      - name: Verify the generated clients
         run: |
           pnpm generate:clients
           adapters=src/modules/automations/infrastructure/adapters
-          if [ -n "$(git status --porcelain -- "$adapters/task-service/generated" "$adapters/notification-service/generated")" ]; then
-            echo "::error::An action client differs from the installed contract. Run pnpm generate:clients and commit the output."
+          if [ -n "$(git status --porcelain -- "$adapters/task-service/generated" "$adapters/notification-service/generated" "$adapters/billing-service/generated")" ]; then
+            echo "::error::A generated client differs from the installed contract. Run pnpm generate:clients and commit the output."
             exit 1
           fi
       - run: pnpm format:check

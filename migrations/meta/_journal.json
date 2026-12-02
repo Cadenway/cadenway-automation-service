@@ -43,6 +43,13 @@
       "when": 1795423445587,
       "tag": "0005_outbox_leases",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796180071422,
+      "tag": "0006_automation_run_claims",
+      "breakpoints": true
     }
   ]
 }

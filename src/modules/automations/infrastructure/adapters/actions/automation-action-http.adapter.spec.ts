@@ -32,6 +32,7 @@ const reservedRun: AutomationRun = {
   createdAt: fixtureTime,
   updatedAt: fixtureTime,
   executedAt: null,
+  executionDecided: true,
 };
 
 interface TaskRequest {

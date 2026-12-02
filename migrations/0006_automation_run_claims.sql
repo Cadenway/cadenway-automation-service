@@ -1,0 +1,12 @@
+-- Expand only: the running version keeps reserving and settling rows. Existing and legacy rows
+-- default to a decided execution, so a new claimant resumes them without a quota read.
+SET LOCAL lock_timeout = '2s';
+--> statement-breakpoint
+ALTER TABLE "automation_runs" DROP CONSTRAINT "automation_runs_status_check";--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD COLUMN "execution_decided" boolean DEFAULT true NOT NULL;--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD COLUMN "lease_token" uuid;--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD COLUMN "lease_expires_at" timestamp (3) with time zone;--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD COLUMN "skip_reason" text;--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD CONSTRAINT "automation_runs_skip_reason_check" CHECK (("automation_runs"."status" = 'skipped') = ("automation_runs"."skip_reason" is not null));--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD CONSTRAINT "automation_runs_lease_check" CHECK (("automation_runs"."lease_token" is null) = ("automation_runs"."lease_expires_at" is null));--> statement-breakpoint
+ALTER TABLE "automation_runs" ADD CONSTRAINT "automation_runs_status_check" CHECK ("automation_runs"."status" in ('pending', 'applied', 'no_op', 'skipped'));

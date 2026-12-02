@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AutomationRule } from '../../../../../domain/aggregates/rules/automation-rule.aggregate.js';
+import type { AutomationRunClaim } from '../../../../models/runs/automation-run-claim.model.js';
 import type { AutomationRun } from '../../../../models/runs/automation-run.model.js';
 import type { AutomationActionExecutor } from '../../../../ports/outbound/actions/runs/automation-action-executor.port.js';
+import type { AutomationRunsQuota } from '../../../../ports/outbound/quotas/runs/automation-runs-quota.port.js';
+import type { AutomationRunSkips } from '../../../../ports/outbound/telemetry/runs/automation-run-skips.port.js';
 import type { AutomationRunsTransaction } from '../../../../ports/outbound/transactions/runs/automation-runs-transaction.port.js';
 import type { AutomationRunsUnitOfWork } from '../../../../ports/outbound/transactions/runs/automation-runs-unit-of-work.port.js';
 import { ExecuteAutomationRule } from './execute-automation-rule.use-case.js';
@@ -35,7 +38,11 @@ const pending: AutomationRun = {
   createdAt: time,
   updatedAt: time,
   executedAt: null,
+  executionDecided: true,
 };
+const leaseToken = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e04';
+const claimOf = (run: AutomationRun): AutomationRunClaim => ({ run, leaseToken });
+const claimed = claimOf(pending);
 const rule = AutomationRule.create(
   {
     organizationId,
@@ -56,7 +63,15 @@ function setup(): {
   const transaction: AutomationRunsTransaction = {
     findBySource: vi.fn().mockResolvedValue(null),
     lockRule: vi.fn().mockResolvedValue(rule),
-    reserve: vi.fn().mockResolvedValue(pending),
+    reserve: vi.fn().mockResolvedValue(claimed),
+    // Leases whatever pending run the latest lookup returned, as an expired or absent lease would.
+    claim: vi.fn(async () => {
+      const lookups = vi.mocked(transaction.findBySource).mock.results;
+      const last = await (lookups.at(-1)?.value as Promise<AutomationRun | null> | undefined);
+      return last?.status === 'pending' ? claimOf(last) : null;
+    }),
+    decideExecution: vi.fn().mockResolvedValue(true),
+    skip: vi.fn().mockResolvedValue(true),
     settle: vi.fn().mockResolvedValue(true),
     appendExecuted: vi.fn().mockResolvedValue(undefined),
   };
@@ -68,6 +83,17 @@ function setup(): {
   };
   const actions: AutomationActionExecutor = { execute: vi.fn().mockResolvedValue('applied') };
   return { transaction, work, actions };
+}
+
+function quota(status: Awaited<ReturnType<AutomationRunsQuota['status']>>): {
+  readonly enforcement: { readonly quota: AutomationRunsQuota; readonly skips: AutomationRunSkips };
+} {
+  return {
+    enforcement: {
+      quota: { status: vi.fn().mockResolvedValue(status) },
+      skips: { recorded: vi.fn() },
+    },
+  };
 }
 
 describe('ExecuteAutomationRule', () => {
@@ -82,10 +108,12 @@ describe('ExecuteAutomationRule', () => {
       taskKey: 'CAD-482',
       ruleAuthorUserId: authorId,
       action,
+      executionDecided: true,
     });
     expect(actions.execute).toHaveBeenCalledWith(pending, undefined);
-    expect(transaction.settle).toHaveBeenCalledWith(runId, 'applied');
-    expect(transaction.appendExecuted).toHaveBeenCalledOnce();
+    expect(transaction.settle).toHaveBeenCalledWith(claimed, 'applied');
+    expect(transaction.appendExecuted).toHaveBeenCalledExactlyOnceWith(pending);
+    expect(transaction.decideExecution).not.toHaveBeenCalled();
     expect(vi.mocked(transaction.reserve).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(actions.execute).mock.invocationCallOrder[0] ?? 0,
     );
@@ -202,7 +230,7 @@ describe('ExecuteAutomationRule', () => {
 
     expect(transaction.reserve).not.toHaveBeenCalled();
     expect(actions.execute).toHaveBeenCalledExactlyOnceWith(reserved, undefined);
-    expect(transaction.settle).toHaveBeenCalledExactlyOnceWith(runId, 'applied');
+    expect(transaction.settle).toHaveBeenCalledExactlyOnceWith(claimOf(reserved), 'applied');
     expect(transaction.appendExecuted).toHaveBeenCalledExactlyOnceWith(reserved);
   });
 
@@ -217,6 +245,7 @@ describe('ExecuteAutomationRule', () => {
     });
     expect(actions.execute).not.toHaveBeenCalled();
     expect(transaction.appendExecuted).not.toHaveBeenCalled();
+    expect(transaction.claim).not.toHaveBeenCalled();
   });
 
   it('does not resend a pending action beyond the downstream receipt window', async () => {
@@ -262,7 +291,7 @@ describe('ExecuteAutomationRule', () => {
     const controller = new AbortController();
     vi.mocked(transaction.reserve).mockImplementation(() => {
       controller.abort();
-      return Promise.resolve(pending);
+      return Promise.resolve(claimed);
     });
     await expect(
       new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(
@@ -286,13 +315,13 @@ describe('ExecuteAutomationRule', () => {
     expect(actions.execute).not.toHaveBeenCalled();
   });
 
-  it('does not emit for a no-op or for a transition settled by another worker', async () => {
+  it('does not emit for a no-op and commits nothing once its lease was taken over', async () => {
     const { transaction, work, actions } = setup();
     vi.mocked(actions.execute).mockResolvedValueOnce('no_op').mockResolvedValueOnce('applied');
     const command = new ExecuteAutomationRule(work, actions, baseActions, () => time);
     await expect(command.execute(input)).resolves.toEqual({ status: 'no_op', runId });
     vi.mocked(transaction.settle).mockResolvedValue(false);
-    await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+    await expect(command.execute(input)).rejects.toThrow('Another delivery holds');
     expect(transaction.appendExecuted).not.toHaveBeenCalled();
   });
 
@@ -302,7 +331,7 @@ describe('ExecuteAutomationRule', () => {
     await expect(
       new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(input),
     ).rejects.toThrow('outbox unavailable');
-    expect(transaction.settle).toHaveBeenCalledWith(runId, 'applied');
+    expect(transaction.settle).toHaveBeenCalledWith(claimed, 'applied');
   });
 
   it('rejects mismatched tenants and source identities', async () => {
@@ -314,5 +343,240 @@ describe('ExecuteAutomationRule', () => {
     vi.mocked(transaction.findBySource).mockResolvedValue({ ...pending, taskKey: 'CAD-483' });
     await expect(command.execute(input)).rejects.toThrow('changed task');
     expect(actions.execute).not.toHaveBeenCalled();
+  });
+
+  describe('one decision per execution key', () => {
+    it.each(['applied', 'no_op', 'skipped'] as const)(
+      'ends on a recorded %s outcome without claiming, reading the quota or acting',
+      async (status) => {
+        const { transaction, work, actions } = setup();
+        const { enforcement } = quota('available');
+        vi.mocked(transaction.findBySource).mockResolvedValue({ ...pending, status });
+        const command = new ExecuteAutomationRule(
+          work,
+          actions,
+          baseActions,
+          () => time,
+          enforcement,
+        );
+
+        await expect(command.execute(input)).resolves.toEqual({ status, runId });
+        expect(transaction.claim).not.toHaveBeenCalled();
+        expect(enforcement.quota.status).not.toHaveBeenCalled();
+        expect(actions.execute).not.toHaveBeenCalled();
+        expect(transaction.settle).not.toHaveBeenCalled();
+      },
+    );
+
+    it('fails for redelivery while another delivery holds a live claim', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('available');
+      vi.mocked(transaction.findBySource).mockResolvedValue(pending);
+      vi.mocked(transaction.claim).mockResolvedValue(null);
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).rejects.toThrow('Another delivery holds');
+      expect(enforcement.quota.status).not.toHaveBeenCalled();
+      expect(actions.execute).not.toHaveBeenCalled();
+      expect(transaction.settle).not.toHaveBeenCalled();
+    });
+
+    it('fails for redelivery when a concurrent delivery created the execution first', async () => {
+      const { transaction, work, actions } = setup();
+      vi.mocked(transaction.reserve).mockResolvedValue(null);
+
+      await expect(
+        new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(input),
+      ).rejects.toThrow('Another delivery holds');
+      expect(actions.execute).not.toHaveBeenCalled();
+    });
+
+    it('returns the outcome another delivery recorded while this one tried to claim', async () => {
+      const { transaction, work, actions } = setup();
+      vi.mocked(transaction.findBySource)
+        .mockResolvedValueOnce(pending)
+        .mockResolvedValueOnce({ ...pending, status: 'skipped' });
+      vi.mocked(transaction.claim).mockResolvedValue(null);
+
+      await expect(
+        new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(input),
+      ).resolves.toEqual({ status: 'skipped', runId });
+      expect(actions.execute).not.toHaveBeenCalled();
+    });
+
+    it('takes over an expired claim and resumes a decided execution without a quota read', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      vi.mocked(transaction.findBySource).mockResolvedValue(pending);
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+      expect(transaction.claim).toHaveBeenCalledExactlyOnceWith(runId);
+      expect(enforcement.quota.status).not.toHaveBeenCalled();
+      expect(transaction.skip).not.toHaveBeenCalled();
+      expect(actions.execute).toHaveBeenCalledExactlyOnceWith(pending, undefined);
+      expect(transaction.settle).toHaveBeenCalledExactlyOnceWith(claimed, 'applied');
+    });
+
+    it('does not act when its lease is taken over before the decision is recorded', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('available');
+      vi.mocked(transaction.reserve).mockResolvedValue(
+        claimOf({ ...pending, executionDecided: false }),
+      );
+      vi.mocked(transaction.decideExecution).mockResolvedValue(false);
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).rejects.toThrow('Another delivery holds');
+      expect(actions.execute).not.toHaveBeenCalled();
+      expect(transaction.settle).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('monthly automation run allowance', () => {
+    const undecided: AutomationRun = { ...pending, executionDecided: false };
+
+    it('reserves an undecided execution and skips it once the allowance is used up', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'skipped', runId });
+      expect(transaction.reserve).toHaveBeenCalledWith(
+        expect.objectContaining({ executionDecided: false }),
+      );
+      expect(enforcement.quota.status).toHaveBeenCalledExactlyOnceWith(organizationId, undefined);
+      expect(transaction.skip).toHaveBeenCalledExactlyOnceWith(
+        claimOf(undecided),
+        'quota.automation-runs-exceeded',
+      );
+      expect(enforcement.skips.recorded).toHaveBeenCalledExactlyOnceWith(
+        undecided,
+        'quota.automation-runs-exceeded',
+      );
+      expect(actions.execute).not.toHaveBeenCalled();
+      expect(transaction.decideExecution).not.toHaveBeenCalled();
+      expect(transaction.settle).not.toHaveBeenCalled();
+      expect(transaction.appendExecuted).not.toHaveBeenCalled();
+    });
+
+    it('records nothing when its lease is taken over before the skip commits', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      vi.mocked(transaction.skip).mockResolvedValue(false);
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).rejects.toThrow('Another delivery holds');
+      expect(enforcement.skips.recorded).not.toHaveBeenCalled();
+      expect(actions.execute).not.toHaveBeenCalled();
+    });
+
+    it.each(['available', 'unavailable'] as const)(
+      'records the decision before acting when the status is %s',
+      async (status) => {
+        const { transaction, work, actions } = setup();
+        const { enforcement } = quota(status);
+        vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+        const command = new ExecuteAutomationRule(
+          work,
+          actions,
+          baseActions,
+          () => time,
+          enforcement,
+        );
+
+        await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+        expect(transaction.decideExecution).toHaveBeenCalledExactlyOnceWith(claimOf(undecided));
+        expect(vi.mocked(transaction.decideExecution).mock.invocationCallOrder[0]).toBeLessThan(
+          vi.mocked(actions.execute).mock.invocationCallOrder[0] ?? 0,
+        );
+        expect(transaction.skip).not.toHaveBeenCalled();
+        expect(transaction.appendExecuted).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('fails open when the quota reader rejects unexpectedly', async () => {
+      const { transaction, work, actions } = setup();
+      const { enforcement } = quota('exceeded');
+      vi.mocked(enforcement.quota.status).mockRejectedValue(new Error('billing exploded'));
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input)).resolves.toEqual({ status: 'applied', runId });
+      expect(transaction.skip).not.toHaveBeenCalled();
+    });
+
+    it('does not act when cancelled while reading the quota', async () => {
+      const { transaction, work, actions } = setup();
+      const controller = new AbortController();
+      const { enforcement } = quota('available');
+      vi.mocked(enforcement.quota.status).mockImplementation(() => {
+        controller.abort();
+        return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+      });
+      vi.mocked(transaction.reserve).mockResolvedValue(claimOf(undecided));
+      const command = new ExecuteAutomationRule(
+        work,
+        actions,
+        baseActions,
+        () => time,
+        enforcement,
+      );
+
+      await expect(command.execute(input, controller.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(transaction.decideExecution).not.toHaveBeenCalled();
+      expect(actions.execute).not.toHaveBeenCalled();
+    });
+
+    it('records the decision of an undecided execution when enforcement is turned off', async () => {
+      const { transaction, work, actions } = setup();
+      vi.mocked(transaction.findBySource).mockResolvedValue(undecided);
+
+      await expect(
+        new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(input),
+      ).resolves.toEqual({ status: 'applied', runId });
+      expect(transaction.decideExecution).toHaveBeenCalledExactlyOnceWith(claimOf(undecided));
+      expect(transaction.skip).not.toHaveBeenCalled();
+    });
   });
 });

@@ -1,6 +1,11 @@
 import type { AutomationAction } from '../../../../../domain/value-objects/rules/automation-action.value-object.js';
+import type { AutomationRunClaim } from '../../../../models/runs/automation-run-claim.model.js';
+import type { AutomationRunsQuotaStatus } from '../../../../models/runs/automation-runs-quota-status.model.js';
 import type { AutomationRun } from '../../../../models/runs/automation-run.model.js';
 import type { AutomationActionExecutor } from '../../../../ports/outbound/actions/runs/automation-action-executor.port.js';
+import type { AutomationRunsQuota } from '../../../../ports/outbound/quotas/runs/automation-runs-quota.port.js';
+import type { AutomationRunSkips } from '../../../../ports/outbound/telemetry/runs/automation-run-skips.port.js';
+import type { AutomationRunsTransaction } from '../../../../ports/outbound/transactions/runs/automation-runs-transaction.port.js';
 import type { AutomationRunsUnitOfWork } from '../../../../ports/outbound/transactions/runs/automation-runs-unit-of-work.port.js';
 import type { ExecuteAutomationRuleInput } from './execute-automation-rule.input.js';
 import type { ExecuteAutomationRuleOutput } from './execute-automation-rule.output.js';
@@ -9,20 +14,56 @@ import type { ExecuteAutomationRuleOutput } from './execute-automation-rule.outp
 const retryWindowMs = 23 * 60 * 60 * 1_000;
 const allowedClockSkewMs = 60 * 1_000;
 
-/** Reserves and carries out a matching rule once for an authenticated source fact. */
+/** Monthly allowance enforcement: the Billing status reader and the skip telemetry. */
+interface QuotaEnforcement {
+  // #region Properties
+  /** Status of the organization's monthly automation run allowance. */
+  readonly quota: AutomationRunsQuota;
+
+  /** Logs and counts each committed skip. */
+  readonly skips: AutomationRunSkips;
+  // #endregion
+}
+
+/** Result of the claim transaction. */
+type ClaimResult =
+  | Readonly<{ kind: 'ignored' }>
+  | Readonly<{ kind: 'held' }>
+  | Readonly<{ kind: 'recorded'; run: AutomationRun }>
+  | Readonly<{ kind: 'claimed'; claim: AutomationRunClaim }>;
+
+/** Thrown so that the trigger is redelivered later instead of acknowledged. */
+function claimedElsewhere(): Error {
+  return new Error('Another delivery holds the automation execution claim.');
+}
+
+/**
+ * Makes one decision per execution key (organization, rule and triggering event) and carries it
+ * out once.
+ *
+ * A delivery first claims the key with a lease, before any quota read or action. A recorded
+ * outcome (applied, no-op or skipped) always wins: the delivery ends without reading the quota and
+ * without acting. A live claim held by another delivery makes this one fail for redelivery. Only
+ * the claimant decides and commits, and it commits nothing once its lease was taken over. The
+ * outcome is committed before the caller acknowledges the trigger.
+ */
 export class ExecuteAutomationRule {
   // #region Constructor
-  /** Binds the tenant transaction and the downstream action owner and rollout. */
+  /**
+   * Binds the tenant transaction, the downstream action owner and rollout, and, when the monthly
+   * allowance is enforced, the quota reader. `null` executes every claimed action.
+   */
   public constructor(
     private readonly work: AutomationRunsUnitOfWork,
     private readonly actions: AutomationActionExecutor,
     private readonly availableActions: readonly AutomationAction['type'][],
     private readonly now: () => Date = () => new Date(),
+    private readonly enforcement: QuotaEnforcement | null = null,
   ) {}
   // #endregion
 
   // #region Methods
-  /** Resumes a durable decision or creates one under a lock on the current rule. */
+  /** Resumes or records a durable decision, or makes one under a lock on the current rule. */
   public async execute(
     input: ExecuteAutomationRuleInput,
     signal?: AbortSignal,
@@ -31,50 +72,119 @@ export class ExecuteAutomationRule {
     if (input.organizationId.toLowerCase() !== input.fact.organizationId.toLowerCase()) {
       throw new Error('Automation source organization does not match the transaction.');
     }
-    const run = await this.work.run(input.organizationId, async (transaction) => {
-      const existing = await transaction.findBySource(input.ruleId, input.sourceEventId);
-      if (existing !== null) return existing;
-      if (!input.allowNewReservation) return null;
-      const rule = await transaction.lockRule(input.ruleId);
-      const concurrent = await transaction.findBySource(input.ruleId, input.sourceEventId);
-      if (concurrent !== null) return concurrent;
-      if (rule?.matches(input.fact) !== true) return null;
-      const state = rule.snapshot();
-      if (!this.availableActions.includes(state.action.type)) {
-        return null;
-      }
-      return transaction.reserve({
-        ruleId: state.ruleId,
-        sourceEventId: input.sourceEventId,
-        taskKey: input.taskKey,
-        action: state.action,
-        ruleAuthorUserId: state.ruleAuthorUserId,
-      });
-    });
-    if (run === null) return { status: 'ignored' };
+    const result = await this.work.run(input.organizationId, (transaction) =>
+      this.claim(transaction, input),
+    );
+    if (result.kind === 'ignored') return { status: 'ignored' };
+    if (result.kind === 'held') throw claimedElsewhere();
+    const run = result.kind === 'recorded' ? result.run : result.claim.run;
     if (run.taskKey !== input.taskKey) throw new Error('Automation source event has changed task.');
-    if (run.status !== 'pending') return { status: run.status, runId: run.id };
+    if (result.kind === 'recorded') {
+      if (run.status === 'pending') throw new Error('A pending automation run has no outcome.');
+      return { status: run.status, runId: run.id };
+    }
+    const { claim } = result;
 
     const ageMs = this.now().getTime() - run.createdAt.getTime();
     if (!Number.isFinite(ageMs) || ageMs < -allowedClockSkewMs || ageMs >= retryWindowMs) {
       throw new Error('Automation action is outside its downstream retry window.');
     }
+    if (!run.executionDecided) {
+      if ((await this.quotaStatus(input.organizationId, signal)) === 'exceeded') {
+        return this.skip(input.organizationId, claim);
+      }
+      const decided = await this.work.run(input.organizationId, (transaction) =>
+        transaction.decideExecution(claim),
+      );
+      if (!decided) throw claimedElsewhere();
+    }
     signal?.throwIfAborted();
     const disposition = await this.actions.execute(run, signal);
-    return this.finish(input.organizationId, run, disposition);
+    return this.finish(input.organizationId, claim, disposition);
+  }
+
+  /** Claims the key or reports why this delivery must not decide. */
+  private async claim(
+    transaction: AutomationRunsTransaction,
+    input: ExecuteAutomationRuleInput,
+  ): Promise<ClaimResult> {
+    const existing = await transaction.findBySource(input.ruleId, input.sourceEventId);
+    if (existing !== null) return this.claimExisting(transaction, existing);
+    if (!input.allowNewReservation) return { kind: 'ignored' };
+    const rule = await transaction.lockRule(input.ruleId);
+    const concurrent = await transaction.findBySource(input.ruleId, input.sourceEventId);
+    if (concurrent !== null) return this.claimExisting(transaction, concurrent);
+    if (rule?.matches(input.fact) !== true) return { kind: 'ignored' };
+    const state = rule.snapshot();
+    if (!this.availableActions.includes(state.action.type)) return { kind: 'ignored' };
+    const claim = await transaction.reserve({
+      ruleId: state.ruleId,
+      sourceEventId: input.sourceEventId,
+      taskKey: input.taskKey,
+      action: state.action,
+      ruleAuthorUserId: state.ruleAuthorUserId,
+      executionDecided: this.enforcement === null,
+    });
+    return claim === null ? { kind: 'held' } : { kind: 'claimed', claim };
+  }
+
+  /** A recorded outcome wins; a pending execution is leased only when no live claim holds it. */
+  private async claimExisting(
+    transaction: AutomationRunsTransaction,
+    run: AutomationRun,
+  ): Promise<ClaimResult> {
+    if (run.status !== 'pending') return { kind: 'recorded', run };
+    const claim = await transaction.claim(run.id);
+    if (claim !== null) return { kind: 'claimed', claim };
+    const current = await transaction.findBySource(run.ruleId, run.sourceEventId);
+    return current !== null && current.status !== 'pending'
+      ? { kind: 'recorded', run: current }
+      : { kind: 'held' };
+  }
+
+  /** Reads the allowance only when enforced and fails open for any failure but cancellation. */
+  private async quotaStatus(
+    organizationId: string,
+    signal?: AbortSignal,
+  ): Promise<AutomationRunsQuotaStatus> {
+    if (this.enforcement === null) return 'available';
+    try {
+      return await this.enforcement.quota.status(organizationId, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      return 'unavailable';
+    }
+  }
+
+  /** Commits the skip under the claim; no action and no outbox event. */
+  private async skip(
+    organizationId: string,
+    claim: AutomationRunClaim,
+  ): Promise<ExecuteAutomationRuleOutput> {
+    const reason = 'quota.automation-runs-exceeded';
+    const skipped = await this.work.run(organizationId, (transaction) =>
+      transaction.skip(claim, reason),
+    );
+    if (!skipped) throw claimedElsewhere();
+    this.enforcement?.skips.recorded(claim.run, reason);
+    return { status: 'skipped', runId: claim.run.id };
   }
 
   /** Commits an applied outcome and its outbox event atomically after the remote call. */
   private async finish(
     organizationId: string,
-    run: AutomationRun,
+    claim: AutomationRunClaim,
     disposition: 'applied' | 'no_op',
   ): Promise<ExecuteAutomationRuleOutput> {
-    await this.work.run(organizationId, async (transaction) => {
-      const changed = await transaction.settle(run.id, disposition);
-      if (changed && disposition === 'applied') await transaction.appendExecuted(run);
+    const settled = await this.work.run(organizationId, async (transaction) => {
+      const changed = await transaction.settle(claim, disposition);
+      if (changed && disposition === 'applied') await transaction.appendExecuted(claim.run);
+      return changed;
     });
-    return { status: disposition, runId: run.id };
+    // The delivery that took the lease over resumes the action with the same idempotency key.
+    if (!settled) throw claimedElsewhere();
+    return { status: disposition, runId: claim.run.id };
   }
   // #endregion
 }
