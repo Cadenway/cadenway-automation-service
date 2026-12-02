@@ -71,6 +71,7 @@ function setup(): {
       return last?.status === 'pending' ? claimOf(last) : null;
     }),
     decideExecution: vi.fn().mockResolvedValue(true),
+    release: vi.fn().mockResolvedValue(true),
     skip: vi.fn().mockResolvedValue(true),
     settle: vi.fn().mockResolvedValue(true),
     appendExecuted: vi.fn().mockResolvedValue(undefined),
@@ -430,6 +431,25 @@ describe('ExecuteAutomationRule', () => {
       expect(transaction.settle).toHaveBeenCalledExactlyOnceWith(claimed, 'applied');
     });
 
+    it('releases its lease when the action fails so that the retry claims it at once', async () => {
+      const { transaction, work, actions } = setup();
+      vi.mocked(actions.execute).mockRejectedValueOnce(new Error('response lost'));
+      const command = new ExecuteAutomationRule(work, actions, baseActions, () => time);
+
+      await expect(command.execute(input)).rejects.toThrow('response lost');
+      expect(transaction.release).toHaveBeenCalledExactlyOnceWith(claimed);
+      expect(transaction.settle).not.toHaveBeenCalled();
+    });
+
+    it('reports the action failure even when the release fails', async () => {
+      const { transaction, work, actions } = setup();
+      vi.mocked(actions.execute).mockRejectedValueOnce(new Error('response lost'));
+      vi.mocked(transaction.release).mockRejectedValueOnce(new Error('database unavailable'));
+
+      await expect(
+        new ExecuteAutomationRule(work, actions, baseActions, () => time).execute(input),
+      ).rejects.toThrow('response lost');
+    });
     it('does not act when its lease is taken over before the decision is recorded', async () => {
       const { transaction, work, actions } = setup();
       const { enforcement } = quota('available');

@@ -397,6 +397,38 @@ describe('automation execution claims', () => {
     expect(events).toBe(1);
   });
 
+  it('releases the claim after a failed action and lets the retry resume the same execution', async () => {
+    const sourceEventId = '01938f6e-0000-7100-8000-000000000007';
+    const actions = owner();
+    actions.execute.mockRejectedValueOnce(new Error('response lost'));
+    const { quota } = billing(
+      () => quotaStatus(false),
+      () => Date.parse('2026-12-02T09:00:00Z'),
+    );
+    const command = new ExecuteAutomationRule(unit, actions, availableActions, undefined, {
+      quota,
+      skips: skips(),
+    });
+
+    await expect(inAtelierNord(() => command.execute(trigger(sourceEventId)))).rejects.toThrow(
+      'response lost',
+    );
+    const released = await stored(sourceEventId);
+    expect(released.runs[0]).toMatchObject({
+      status: 'pending',
+      executionDecided: true,
+      leaseToken: null,
+      leaseExpiresAt: null,
+    });
+
+    await expect(inAtelierNord(() => command.execute(trigger(sourceEventId)))).resolves.toEqual({
+      status: 'applied',
+      runId: released.runs[0]?.id,
+    });
+    expect(actions.execute).toHaveBeenCalledTimes(2);
+    expect(actions.execute.mock.calls[1]?.[0].id).toBe(released.runs[0]?.id);
+    expect((await stored(sourceEventId)).events).toBe(1);
+  });
   it('refuses a skip once the execution was decided and keeps every outcome final', async () => {
     const sourceEventId = '01938f6e-0000-7100-8000-000000000006';
     const result = await inAtelierNord(() =>

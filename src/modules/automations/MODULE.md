@@ -117,7 +117,11 @@ without an automatic replay.
   quota read or action. A recorded outcome (applied, no-op or skipped) is never claimed again and
   ends the delivery without an action. A live claim held by another delivery fails this one for
   redelivery. An expired claim is taken over. Only the lease holder records a decision or an
-  outcome, and a claimant whose lease was taken over commits nothing.
+  outcome, and a claimant whose lease was taken over commits nothing. A claimant whose action
+  call fails releases its lease, keeping the execution and its decision, so the retry claims it
+  at once.
+- A quota status whose month has already ended when it arrives is read once more and never
+  decides alone; when the second answer is not current either, the execution runs.
 - A claimant reads the quota only before it records the choice to execute. A later claimant of a
   decided execution resumes the action with the same idempotency key, without a quota read. A
   skipped execution never runs later, even after the month rolls over or the plan changes.
@@ -149,5 +153,21 @@ before the job completes.
   its data writes.
 - Automation reads Billing's monthly allowance status as itself (`system` actor, organization
   claim) through the generated client of the published contract, and fails open.
+- Rollout and rollback of the execution claims: migration `0006_automation_run_claims` only
+  expands `automation_runs`, and rows written by an older release default to a decided
+  execution. An older release ignores leases and treats every pending row as authorized to
+  execute, including a claim still waiting for its quota decision. Once
+  `AUTOMATION_RUNS_QUOTA_ENFORCED` has been on, never roll back below this release while
+  undecided claims exist. First set the flag to false on every replica, then wait until the
+  query below, run as the migrator role, returns 0 before rolling back. Retry the dead-lettered
+  job of any remaining row with the flag off so that it is decided.
+
+  ```sql
+  begin;
+  set local app.system_access = 'on';
+  select count(*) from automation_runs where status = 'pending' and not execution_decided;
+  commit;
+  ```
+
 - The gateway routes authorized reads. Task supplies current visibility for the public run
   history. Automation has no direct cross-service read path.

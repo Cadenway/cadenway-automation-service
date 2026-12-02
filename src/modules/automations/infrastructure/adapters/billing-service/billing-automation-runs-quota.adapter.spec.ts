@@ -140,7 +140,11 @@ describe('BillingAutomationRunsQuota', () => {
   });
 
   it('reads the status again once the month it describes has ended', async () => {
-    const { quota, calls, clock } = setup([() => status(true), () => status(false)]);
+    const january = { start: '2027-01-01T00:00:00Z', end: '2027-02-01T00:00:00Z' };
+    const { quota, calls, clock } = setup([
+      () => status(true),
+      () => status(false, 'private, max-age=60', january),
+    ]);
     clock.now = Date.parse(december.end) - 10_000;
 
     await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
@@ -181,6 +185,48 @@ describe('BillingAutomationRunsQuota', () => {
     await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
     recovered = true;
     await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+  });
+
+  describe('around midnight UTC on the first day of a month', () => {
+    const january = { start: '2027-01-01T00:00:00Z', end: '2027-02-01T00:00:00Z' };
+    const justAfterMidnight = Date.parse(january.start) + 500;
+
+    it('reads again when the answer describes the month that has just ended', async () => {
+      const { quota, calls, clock } = setup([
+        () => status(true, 'private, max-age=60', december),
+        () => status(false, 'private, max-age=60', january),
+      ]);
+      clock.now = justAfterMidnight;
+
+      await expect(quota.status(atelierNord)).resolves.toBe('available');
+      expect(calls).toHaveLength(2);
+      await expect(quota.status(atelierNord)).resolves.toBe('available');
+      expect(calls).toHaveLength(2);
+    });
+
+    it('fails open without keeping anything when the second answer is not current either', async () => {
+      const { quota, calls, clock } = setup([
+        () => status(true, 'private, max-age=60', december),
+        () => status(true, 'private, max-age=60', december),
+        () => status(true, 'private, max-age=60', january),
+      ]);
+      clock.now = justAfterMidnight;
+
+      await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
+      expect(calls).toHaveLength(2);
+      await expect(quota.status(atelierNord)).resolves.toBe('exceeded');
+      expect(calls).toHaveLength(3);
+    });
+
+    it('fails open when the second read fails', async () => {
+      const { quota, clock } = setup([
+        () => status(true, 'private, max-age=60', december),
+        () => new Response('{}', { status: 200 }),
+      ]);
+      clock.now = justAfterMidnight;
+
+      await expect(quota.status(atelierNord)).resolves.toBe('unavailable');
+    });
   });
 
   it('bounds the organizations it keeps', async () => {

@@ -44,9 +44,9 @@ import { z } from 'zod';
  * `AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED` enables new comment reservations
  * with the Task transport, and notification reservations when `NOTIFICATION_SERVICE_URL`
  * is also configured.
- * AUTOMATION_RUNS_QUOTA_ENFORCED makes the worker skip new executions while Billing reports the
+ * `AUTOMATION_RUNS_QUOTA_ENFORCED` makes the worker skip new executions while Billing reports the
  * monthly automation run allowance as used up. It requires the Automation signing key and
- * BILLING_SERVICE_URL; when Billing cannot answer, executions run.
+ * `BILLING_SERVICE_URL`; when Billing cannot answer, executions run.
  *
  * @type {BaseConfig & DatabaseConfig & MessagingConfig & InternalTokenVerifierConfig}
  */

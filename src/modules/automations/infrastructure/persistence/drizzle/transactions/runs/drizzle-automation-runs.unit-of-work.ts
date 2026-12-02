@@ -149,6 +149,14 @@ export class DrizzleAutomationRunsUnitOfWork implements AutomationRunsUnitOfWork
             .returning({ id: automationRuns.id });
           return rows.length === 1;
         },
+        release: async (claim) => {
+          const rows = await scope.db
+            .update(automationRuns)
+            .set({ leaseToken: null, leaseExpiresAt: null, updatedAt: sql`now()` })
+            .where(heldBy(claim))
+            .returning({ id: automationRuns.id });
+          return rows.length === 1;
+        },
         skip: async (claim, reason) => {
           const rows = await scope.db
             .update(automationRuns)

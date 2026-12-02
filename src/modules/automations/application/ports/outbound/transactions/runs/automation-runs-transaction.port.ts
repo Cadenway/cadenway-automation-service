@@ -34,6 +34,12 @@ export interface AutomationRunsTransaction {
   /** Records the choice to execute and renews the lease before the action leaves the service. */
   readonly decideExecution: (claim: AutomationRunClaim) => Promise<boolean>;
 
+  /**
+   * Gives up the lease after a failed attempt, keeping the execution identity and any recorded
+   * decision, so that the next delivery can claim it at once.
+   */
+  readonly release: (claim: AutomationRunClaim) => Promise<boolean>;
+
   /** Records the final skip outcome with its reason and releases the lease. */
   readonly skip: (claim: AutomationRunClaim, reason: AutomationRunSkipReason) => Promise<boolean>;
 

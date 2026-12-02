@@ -83,6 +83,33 @@ async function prepareEnabledRulesIndex(client: pg.PoolClient): Promise<void> {
   }
 }
 
+/** Checks that `0006_automation_run_claims` adds `NOT VALID`, validated once its transaction commits. */
+const automationRunChecks = [
+  'automation_runs_status_check',
+  'automation_runs_skip_reason_check',
+  'automation_runs_lease_check',
+] as const;
+
+/**
+ * Validates each automation run check in its own statement, outside the Drizzle transaction, so
+ * the scan holds only a lock that lets rule executions keep writing. Already valid checks are
+ * skipped, which makes a rerun after an interruption safe.
+ */
+async function validateAutomationRunChecks(client: pg.PoolClient): Promise<void> {
+  const { rows } = await client.query<{ readonly name: string; readonly validated: boolean }>(
+    `select conname as name, convalidated as validated from pg_constraint
+      where conrelid = to_regclass('public.automation_runs') and conname = any($1::text[])`,
+    [automationRunChecks],
+  );
+  for (const name of automationRunChecks) {
+    const check = rows.find((row) => row.name === name);
+    if (check === undefined) throw new Error(`The automation run check ${name} is missing.`);
+    if (!check.validated) {
+      await client.query(`ALTER TABLE public.automation_runs VALIDATE CONSTRAINT ${name}`);
+    }
+  }
+}
+
 if (!existsSync(`${migrationsFolder}/meta/_journal.json`)) {
   console.log('No migration has been generated yet: nothing to apply.');
 } else {
@@ -100,6 +127,7 @@ if (!existsSync(`${migrationsFolder}/meta/_journal.json`)) {
       await prepareEnabledRulesIndex(client);
       await migrate(drizzle({ client }), { migrationsFolder });
       await finishOutboxLeaseMigration(client);
+      await validateAutomationRunChecks(client);
       console.log('Migrations applied.');
     } finally {
       client.release(true);

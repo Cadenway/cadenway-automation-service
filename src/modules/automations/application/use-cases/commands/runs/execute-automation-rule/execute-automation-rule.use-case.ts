@@ -99,8 +99,26 @@ export class ExecuteAutomationRule {
       if (!decided) throw claimedElsewhere();
     }
     signal?.throwIfAborted();
-    const disposition = await this.actions.execute(run, signal);
+    let disposition: 'applied' | 'no_op';
+    try {
+      disposition = await this.actions.execute(run, signal);
+    } catch (error) {
+      await this.release(input.organizationId, claim);
+      throw error;
+    }
     return this.finish(input.organizationId, claim, disposition);
+  }
+
+  /**
+   * Gives up the lease after a failed or uncertain action so that the retry claims it at once and
+   * resends the same execution identity. A failed release leaves the lease to expire.
+   */
+  private async release(organizationId: string, claim: AutomationRunClaim): Promise<void> {
+    try {
+      await this.work.run(organizationId, (transaction) => transaction.release(claim));
+    } catch {
+      // The original action failure is the one the delivery reports.
+    }
   }
 
   /** Claims the key or reports why this delivery must not decide. */

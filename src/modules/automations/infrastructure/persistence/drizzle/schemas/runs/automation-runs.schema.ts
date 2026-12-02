@@ -19,9 +19,8 @@ import type { AutomationAction } from '../../../../../domain/value-objects/rules
  * Durable, tenant-scoped execution claims, their recorded outcome and the applied-action history.
  *
  * One row per organization, rule and triggering event. A pending row is leased by the delivery
- * that decides it; xecuted, 
-o_op and skipped rows are final and never claimed again.
- * xecution_decided is false only while a claimant may still skip the execution for quota.
+ * that decides it; `applied`, `no_op` and `skipped` rows are final and never claimed again.
+ * `execution_decided` is false only while a claimant may still skip the execution for quota.
  */
 export const automationRuns = pgTable(
   'automation_runs',
