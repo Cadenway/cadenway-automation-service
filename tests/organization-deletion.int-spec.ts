@@ -17,6 +17,7 @@ import { AppModule } from '../src/app.module.js';
 import { appConfigSchema } from '../src/config/app-config.js';
 import { AUTOMATION_TASK_TRIGGER_QUEUE } from '../src/config/job-queues.js';
 import { ResumeOrganizationErasures } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
+import { AreOrganizationRunsStopped } from '../src/modules/organization-deletion/public/deletion/are-organization-runs-stopped.js';
 import { EraseOrganization } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
 import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { SqlOrganizationDataEraser } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/erasure/sql-organization-data-eraser.repository.js';
@@ -41,6 +42,8 @@ const resumedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e30';
 const recoveredOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e40';
 /** An organization whose erasure waits for a running trigger job. */
 const busyOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e50';
+/** An organization whose cancellation of deletion was missed. */
+const missedCancellation = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e70';
 /** An organization whose erasure job was given up, then resumed. */
 const abandonedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e60';
 /** Camille Martin (CM), author of every rule of the spec. */
@@ -48,7 +51,7 @@ const camille = '01938f6e-8a42-7d5b-b2c9-5e1f3a6d9c24';
 const deletionId = '019a7a10-2b3c-7d4e-8f5a-6b7c8d9e0f11';
 
 /** Tables with an `organization_id` the erasure keeps. */
-const keptTables = ['organization_deletions', 'outbox_events'];
+const keptTables = ['organization_deletions'];
 
 function compose(...args: readonly string[]): string {
   return execFileSync(
@@ -303,13 +306,19 @@ describe('organization deletion with PostgreSQL and NATS', () => {
   }
 
   /** Adds an outbox row of the organization in a status: `failed` rows were parked for good. */
-  async function outbox(organizationId: string, status: 'failed' | 'sent'): Promise<void> {
-    await query(
-      `insert into outbox_events (id, event_name, subject, stream, organization_id, payload, status, sent_at)
+  async function outbox(
+    organizationId: string,
+    status: 'failed' | 'sent' | 'pending',
+  ): Promise<string> {
+    const [row] = await query<{ id: string }>(
+      `insert into outbox_events
+         (id, event_name, subject, stream, organization_id, payload, status, sent_at, next_attempt_at)
        values (gen_random_uuid(), 'automation.executed.v1', 'evt.automation.executed.v1', 'EVENTS',
-               $1, '{}', $2, case when $2 = 'sent' then now() end)`,
+               $1, '{}', $2, case when $2 = 'sent' then now() end, now() + interval '1 day')
+       returning id`,
       [organizationId, status],
     );
+    return row?.id ?? '';
   }
 
   async function state(organizationId: string): Promise<unknown[]> {
@@ -536,11 +545,6 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await outbox(atelierNord, 'sent');
       await outbox(studioPivot, 'failed');
       const studioBefore = await rowsOf(studioPivot);
-      const sentBefore = await query(
-        `select count(*)::int as count from outbox_events
-          where organization_id = $1 and status = 'sent'`,
-        [atelierNord],
-      );
 
       await deliver(...deletionEvent('deleted', atelierNord, 5));
       await erased(atelierNord);
@@ -550,19 +554,8 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       ]);
       await expectErased(atelierNord);
       expect(
-        await query(
-          `select count(*)::int as count from outbox_events
-            where organization_id = $1 and status = 'sent'`,
-          [atelierNord],
-        ),
-      ).toEqual(sentBefore);
-      expect(
-        await query(
-          `select count(*)::int as count from outbox_events
-            where organization_id = $1 and status <> 'sent'`,
-          [atelierNord],
-        ),
-      ).toEqual([{ count: 0 }]);
+        await query('select id from outbox_events where organization_id = $1', [atelierNord]),
+      ).toEqual([]);
       expect(await rowsOf(studioPivot)).toEqual(studioBefore);
     });
 
@@ -572,7 +565,11 @@ describe('organization deletion with PostgreSQL and NATS', () => {
           where table_schema = 'public' and column_name = 'organization_id'`,
       );
       expect(tables.map((row) => row.table_name).sort()).toEqual(
-        [...SqlOrganizationDataEraser.tables, ...keptTables].sort(),
+        [
+          ...SqlOrganizationDataEraser.tables,
+          SqlOrganizationDataEraser.settled.table,
+          ...keptTables,
+        ].sort(),
       );
     });
 
@@ -619,8 +616,9 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       ).resolves.toEqual({ outcome: 'erased', batches: 0, rows: 0 });
     });
 
-    it('does not finish while a trigger job of the organization still runs', async () => {
+    it('does not finish while a trigger job runs or an outbox row is unsettled', async () => {
       await seed(busyOrganization, 1);
+      const pending = await outbox(busyOrganization, 'pending');
       await query(
         `insert into organization_deletions
            (organization_id, applied_sequence, runs_stopped, deleted_at, next_erasure_at)
@@ -661,13 +659,27 @@ describe('organization deletion with PostgreSQL and NATS', () => {
         ]),
       ).toEqual([{ erased_at: null }]);
 
+      // The job finishes during the wait: the outbox row the relay has not settled keeps it open.
       await query("update pgboss.job set state = 'completed' where id = $1", [jobId]);
+      await expect(
+        runWithOrganizationContext(context, () =>
+          erase.execute({ organizationId: busyOrganization }),
+        ),
+      ).rejects.toThrow('unsettled outbox rows');
+      expect(await query('select id from pgboss.job where id = $1', [jobId])).toEqual([]);
+
+      await query(`update outbox_events set status = 'sent', sent_at = now() where id = $1`, [
+        pending,
+      ]);
       await expect(
         runWithOrganizationContext(context, () =>
           erase.execute({ organizationId: busyOrganization }),
         ),
       ).resolves.toMatchObject({ outcome: 'erased' });
       await expectErased(busyOrganization);
+      expect(
+        await query('select id from outbox_events where organization_id = $1', [busyOrganization]),
+      ).toEqual([]);
     });
 
     it('resumes an erasure whose job was given up, with a new attempt and job', async () => {
@@ -722,7 +734,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       exportCalls.length = 0;
       const recover = service().get(RecoverDeletedOrganizations);
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1, released: 0 });
       await erased(recoveredOrganization);
       expect(await query('select cursor from organization_deletion_recovery')).toEqual([
         { cursor: 'after-first' },
@@ -730,7 +742,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await expectErased(recoveredOrganization);
 
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0, released: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['after-first']);
       const token = exportCalls[0]?.authorization?.replace(/^Bearer /u, '') ?? '';
       const claims = JSON.parse(
@@ -744,7 +756,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await query("update organization_deletion_recovery set cursor = 'stale'");
       exportCalls.length = 0;
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['stale', null, 'after-first']);
 
       await query(
@@ -752,7 +764,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
             set cursor = 'after-first', last_full_scan_at = now() - interval '25 hours'`,
       );
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual([null, 'after-first']);
       expect(
         await query(
@@ -760,6 +772,32 @@ describe('organization deletion with PostgreSQL and NATS', () => {
              from organization_deletion_recovery`,
         ),
       ).toEqual([{ cursor: 'after-first', full_scan_started_at: null, recent: true }]);
+    });
+
+    it('starts the runs again when a full scan a day after deleteAt finds no tombstone', async () => {
+      await query(
+        `insert into organization_deletions (organization_id, applied_sequence, runs_stopped, stop_delete_at)
+         values ($1, 1, true, now() - interval '2 days')`,
+        [missedCancellation],
+      );
+      await query(
+        `update organization_deletion_recovery
+            set full_scan_started_at = null, last_full_scan_at = now() - interval '25 hours'`,
+      );
+
+      await expect(service().get(RecoverDeletedOrganizations).execute()).resolves.toEqual({
+        pages: 2,
+        recorded: 0,
+        released: 1,
+      });
+      expect(await state(missedCancellation)).toEqual([
+        { applied_sequence: 1, runs_stopped: false, deleted: false },
+      ]);
+      expect(
+        await runWithOrganizationContext(systemContext(missedCancellation), () =>
+          service().get(AreOrganizationRunsStopped).execute({ organizationId: missedCancellation }),
+        ),
+      ).toBe(false);
     });
   });
 });

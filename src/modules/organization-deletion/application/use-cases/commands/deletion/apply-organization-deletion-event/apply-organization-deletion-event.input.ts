@@ -16,5 +16,8 @@ export interface ApplyOrganizationDeletionEventInput {
 
   /** The `occurredAt` of the event: the time of the tombstone for a final deletion. */
   readonly occurredAt: Date;
+
+  /** The `deleteAt` of a scheduling, `null` for the other two events. */
+  readonly deleteAt: Date | null;
   // #endregion
 }

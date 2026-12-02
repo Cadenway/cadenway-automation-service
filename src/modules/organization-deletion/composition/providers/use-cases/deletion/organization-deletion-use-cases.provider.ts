@@ -15,17 +15,21 @@ import { EraseOrganization } from '../../../../application/use-cases/commands/er
 import { AreOrganizationRunsStopped } from '../../../../application/use-cases/queries/deletion/are-organization-runs-stopped/are-organization-runs-stopped.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { OrganizationDeletedOrganizations } from '../../../../infrastructure/adapters/organization-service/organization-deleted-organizations.adapter.js';
+import type { ErasedQueue } from '../../../../infrastructure/persistence/drizzle/repositories/erasure/sql-organization-data-eraser.repository.js';
 import { SqlOrganizationDataEraser } from '../../../../infrastructure/persistence/drizzle/repositories/erasure/sql-organization-data-eraser.repository.js';
 import { ORGANIZATION_DELETION_UNIT_OF_WORK } from '../../../tokens/deletion/organization-deletion-unit-of-work.token.js';
 
 /**
  * The queues whose jobs of a deleted organization the erasure removes: every declared queue but
- * the erasure's own, with their dead-letter queues.
+ * the erasure's own, grouped by organization when the queue limits its concurrency per organization,
+ * with their dead-letter queues, found by the organization of the job envelope.
  */
-const erasedQueues: readonly string[] = jobQueues
-  .map((queue) => queue.name)
-  .filter((name: string) => name !== AUTOMATION_ERASE_ORGANIZATION_QUEUE.name)
-  .flatMap((name: string) => [name, `${name}.dead-letter`]);
+const erasedQueues: readonly ErasedQueue[] = jobQueues
+  .filter((queue) => queue.name !== AUTOMATION_ERASE_ORGANIZATION_QUEUE.name)
+  .flatMap((queue): ErasedQueue[] => [
+    { name: queue.name, grouped: 'organizationConcurrency' in queue },
+    { name: `${queue.name}.dead-letter`, grouped: false },
+  ]);
 
 /** The source bound while the organization deletion is off: never read, since nothing runs. */
 const disabledSource: DeletedOrganizationsSource = {

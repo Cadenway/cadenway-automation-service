@@ -72,9 +72,14 @@ export class RecoverDeletedOrganizationsHandler implements OnApplicationBootstra
     }
     job.signal.throwIfAborted();
     const output = await this.recover.execute(job.signal);
-    if (output.recorded > 0) {
+    if (output.recorded > 0 || output.released > 0) {
       this.logger.log(
-        { jobId: job.id, pages: output.pages, recorded: output.recorded },
+        {
+          jobId: job.id,
+          pages: output.pages,
+          recorded: output.recorded,
+          released: output.released,
+        },
         'Missed organization deletions recorded',
       );
     }

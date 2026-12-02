@@ -26,5 +26,11 @@ export interface OrganizationDeletionRepository {
    * next attempt is due, the longest due first. Needs a system transaction: it spans organizations.
    */
   listDueErasures(limit: number): Promise<readonly string[]>;
+
+  /**
+   * Lists up to `limit` organizations whose runs a scheduling stopped, without tombstone, whose
+   * `deleteAt` is at or before `before`. Needs a system transaction: it spans organizations.
+   */
+  listReleasableStops(before: Date, limit: number): Promise<readonly string[]>;
   // #endregion
 }

@@ -15,6 +15,7 @@ function toState(row: OrganizationDeletionRow): OrganizationDeletion {
     organizationId: row.organizationId,
     appliedSequence: row.appliedSequence,
     runsStopped: row.runsStopped,
+    stopDeleteAt: row.stopDeleteAt,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
     erasureAttempts: row.erasureAttempts,
@@ -82,6 +83,7 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
       organizationId,
       appliedSequence,
       runsStopped,
+      stopDeleteAt,
       deletedAt,
       erasedAt,
       erasureAttempts,
@@ -92,6 +94,7 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
       .set({
         appliedSequence,
         runsStopped,
+        stopDeleteAt,
         deletedAt,
         erasedAt,
         erasureAttempts,
@@ -114,6 +117,22 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
         ),
       )
       .orderBy(asc(organizationDeletions.nextErasureAt), asc(organizationDeletions.organizationId))
+      .limit(limit);
+    return rows.map((row) => row.organizationId);
+  }
+
+  /** Reads the stops to release through `organization_deletions_stop_delete_at_idx`. */
+  public async listReleasableStops(before: Date, limit: number): Promise<readonly string[]> {
+    const rows = await this.db
+      .select({ organizationId: organizationDeletions.organizationId })
+      .from(organizationDeletions)
+      .where(
+        and(
+          isNotNull(organizationDeletions.stopDeleteAt),
+          lte(organizationDeletions.stopDeleteAt, before),
+        ),
+      )
+      .orderBy(asc(organizationDeletions.stopDeleteAt), asc(organizationDeletions.organizationId))
       .limit(limit);
     return rows.map((row) => row.organizationId);
   }

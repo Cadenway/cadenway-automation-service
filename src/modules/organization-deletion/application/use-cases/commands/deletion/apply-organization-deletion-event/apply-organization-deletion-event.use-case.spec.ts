@@ -17,6 +17,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
         organizationId: atelierNord,
         deletionSequence: 1,
         occurredAt,
+        deleteAt: occurredAt,
       }),
     ).resolves.toEqual({ outcome: 'applied', erasureEnqueued: false });
     expect(memory.states.get(atelierNord)).toMatchObject({ appliedSequence: 1, runsStopped: true });
@@ -26,6 +27,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
         organizationId: atelierNord,
         deletionSequence: 2,
         occurredAt,
+        deleteAt: occurredAt,
       }),
     ).resolves.toEqual({ outcome: 'applied', erasureEnqueued: false });
     expect(memory.states.get(atelierNord)).toMatchObject({
@@ -44,6 +46,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
       organizationId: atelierNord,
       deletionSequence: 2,
       occurredAt,
+      deleteAt: null,
     });
     await expect(
       apply.execute({
@@ -51,6 +54,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
         organizationId: atelierNord,
         deletionSequence: 1,
         occurredAt,
+        deleteAt: occurredAt,
       }),
     ).resolves.toEqual({ outcome: 'stale', erasureEnqueued: false });
     expect(memory.states.get(atelierNord)).toMatchObject({
@@ -61,7 +65,10 @@ describe('ApplyOrganizationDeletionEvent', () => {
 
   it('records the tombstone with its erasure whatever the sequence applied and drops every later event', async () => {
     const memory = deletionMemory();
-    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(9);
+    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(
+      9,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     memory.states.set(atelierNord, scheduled.snapshot);
     const apply = new ApplyOrganizationDeletionEvent(memory.work, () => occurredAt);
 
@@ -71,6 +78,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
         organizationId: atelierNord,
         deletionSequence: 3,
         occurredAt,
+        deleteAt: occurredAt,
       }),
     ).resolves.toEqual({ outcome: 'applied', erasureEnqueued: true });
     expect(memory.states.get(atelierNord)).toMatchObject({
@@ -81,7 +89,13 @@ describe('ApplyOrganizationDeletionEvent', () => {
     });
     for (const kind of ['scheduled', 'cancelled', 'deleted'] as const) {
       await expect(
-        apply.execute({ kind, organizationId: atelierNord, deletionSequence: 12, occurredAt }),
+        apply.execute({
+          kind,
+          organizationId: atelierNord,
+          deletionSequence: 12,
+          occurredAt,
+          deleteAt: occurredAt,
+        }),
       ).resolves.toEqual({ outcome: 'dropped', erasureEnqueued: false });
     }
     expect(memory.states.get(atelierNord)?.deletedAt).toEqual(occurredAt);

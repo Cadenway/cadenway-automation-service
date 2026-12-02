@@ -21,7 +21,10 @@ function eraser(batches: readonly OrganizationErasureBatch[]) {
 describe('EraseOrganization', () => {
   it('erases nothing of an organization without a tombstone', async () => {
     const memory = deletionMemory();
-    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(1);
+    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     memory.states.set(atelierNord, scheduled.snapshot);
     const { adapter, eraseBatch } = eraser([]);
 

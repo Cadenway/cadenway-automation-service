@@ -78,6 +78,16 @@ export function deletionMemory(): DeletionMemory {
               .map((state) => state.organizationId)
               .slice(0, limit),
           ),
+        listReleasableStops: (before: Date, limit: number) =>
+          Promise.resolve(
+            [...states.values()]
+              .filter(
+                (state) =>
+                  state.stopDeleteAt !== null && state.stopDeleteAt.getTime() <= before.getTime(),
+              )
+              .map((state) => state.organizationId)
+              .slice(0, limit),
+          ),
       },
       erasures: {
         enqueue: (organizationId: string, attempt: number) => {

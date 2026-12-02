@@ -8,7 +8,10 @@ const deletedAt = new Date('2027-01-01T10:00:00.000Z');
 
 describe('OrganizationDeletion', () => {
   it('stops the runs at a scheduling and starts them again at its cancellation', () => {
-    const [scheduled, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1);
+    const [scheduled, stopped] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     const [cancelled, resumed] = stopped.cancel(2);
 
     expect(scheduled).toBe('applied');
@@ -19,14 +22,17 @@ describe('OrganizationDeletion', () => {
 
   it('ignores a scheduling that arrives after its own cancellation', () => {
     const [, cancelled] = OrganizationDeletion.initial(atelierNord).cancel(2);
-    const [outcome, state] = cancelled.schedule(1);
+    const [outcome, state] = cancelled.schedule(1, new Date('2027-01-01T10:00:00.000Z'));
 
     expect(outcome).toBe('stale');
     expect(state.snapshot).toMatchObject({ appliedSequence: 2, runsStopped: false });
   });
 
   it('ignores the cancellation of an older deletion after the scheduling of a newer one', () => {
-    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(3);
+    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(
+      3,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     const [outcome, state] = scheduled.cancel(2);
 
     expect(outcome).toBe('stale');
@@ -34,7 +40,10 @@ describe('OrganizationDeletion', () => {
   });
 
   it('applies the final deletion whatever the sequence applied and drops every later event', () => {
-    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(7);
+    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(
+      7,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     const [outcome, deleted] = scheduled.delete(4, deletedAt);
 
     expect(outcome).toBe('applied');
@@ -46,7 +55,10 @@ describe('OrganizationDeletion', () => {
     });
     expect(deleted.awaitsErasure()).toBe(true);
     expect(deleted.cancel(9)).toEqual(['dropped', deleted]);
-    expect(deleted.schedule(10)).toEqual(['dropped', deleted]);
+    expect(deleted.schedule(10, new Date('2027-01-01T10:00:00.000Z'))).toEqual([
+      'dropped',
+      deleted,
+    ]);
     expect(deleted.delete(11, new Date())).toEqual(['dropped', deleted]);
   });
 
@@ -71,9 +83,9 @@ describe('OrganizationDeletion', () => {
   });
 
   it('refuses a sequence below one and a stored state that breaks an invariant', () => {
-    expect(() => OrganizationDeletion.initial(atelierNord).schedule(0)).toThrow(
-      OrganizationDeletionError,
-    );
+    expect(() =>
+      OrganizationDeletion.initial(atelierNord).schedule(0, new Date('2027-01-01T10:00:00.000Z')),
+    ).toThrow(OrganizationDeletionError);
     expect(() => OrganizationDeletion.initial(atelierNord).cancel(1.5)).toThrow(
       OrganizationDeletionError,
     );
@@ -85,6 +97,7 @@ describe('OrganizationDeletion', () => {
         organizationId: atelierNord,
         appliedSequence: -1,
         runsStopped: false,
+        stopDeleteAt: null,
         deletedAt: null,
         erasedAt: null,
         erasureAttempts: 0,
@@ -96,6 +109,7 @@ describe('OrganizationDeletion', () => {
         organizationId: atelierNord,
         appliedSequence: 3,
         runsStopped: false,
+        stopDeleteAt: null,
         deletedAt,
         erasedAt: null,
         erasureAttempts: 0,
@@ -107,6 +121,7 @@ describe('OrganizationDeletion', () => {
         organizationId: atelierNord,
         appliedSequence: 3,
         runsStopped: true,
+        stopDeleteAt: null,
         deletedAt,
         erasedAt: null,
         erasureAttempts: -1,
@@ -118,6 +133,7 @@ describe('OrganizationDeletion', () => {
         organizationId: atelierNord,
         appliedSequence: 3,
         runsStopped: true,
+        stopDeleteAt: null,
         deletedAt: null,
         erasedAt: deletedAt,
         erasureAttempts: 0,
@@ -148,6 +164,29 @@ describe('OrganizationDeletion', () => {
       OrganizationDeletionError,
     );
     expect(() => first.finishErasure(now).startErasureAttempt(now)).toThrow(
+      OrganizationDeletionError,
+    );
+  });
+
+  it('keeps the deleteAt of the stop and releases it only after a full scan a day after it', () => {
+    const deleteAt = new Date('2027-01-01T10:00:00.000Z');
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, deleteAt);
+    expect(stopped.snapshot).toMatchObject({ runsStopped: true, stopDeleteAt: deleteAt });
+
+    expect(stopped.releaseExpiredStop(new Date('2027-01-02T09:59:59.000Z'))).toBe(stopped);
+    const released = stopped.releaseExpiredStop(new Date('2027-01-02T10:00:00.000Z'));
+    expect(released.snapshot).toMatchObject({
+      appliedSequence: 1,
+      runsStopped: false,
+      stopDeleteAt: null,
+    });
+
+    const [, deleted] = stopped.delete(2, deleteAt);
+    expect(deleted.snapshot.stopDeleteAt).toBeNull();
+    expect(deleted.releaseExpiredStop(new Date('2027-02-01T00:00:00.000Z'))).toBe(deleted);
+    const [, cancelled] = stopped.cancel(2);
+    expect(cancelled.snapshot).toMatchObject({ runsStopped: false, stopDeleteAt: null });
+    expect(() => OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null })).toThrow(
       OrganizationDeletionError,
     );
   });

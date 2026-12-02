@@ -89,6 +89,7 @@ export class OrganizationDeletionEventsHandler implements OnApplicationBootstrap
       organizationId: payload.organizationId.toLowerCase(),
       deletionSequence: payload.deletionSequence,
       occurredAt: new Date(payload.occurredAt),
+      deleteAt: 'deleteAt' in payload ? new Date(payload.deleteAt) : null,
     });
   }
   // #endregion

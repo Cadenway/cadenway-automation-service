@@ -64,13 +64,16 @@ describe('OrganizationDeletionEventsHandler', () => {
       deletionSequence: 3,
       occurredAt: '2027-01-01T10:00:05Z',
     };
-    for (const subscription of subscriptions) await subscription.handle(payload, context);
+    const [scheduled, ...others] = subscriptions;
+    await scheduled?.handle({ ...payload, deleteAt: '2027-01-31T10:00:05Z' }, context);
+    for (const subscription of others) await subscription.handle(payload, context);
     expect(execute.mock.calls.map(([input]) => input as unknown)).toEqual(
       ['scheduled', 'cancelled', 'deleted'].map((kind) => ({
         kind,
         organizationId: '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f',
         deletionSequence: 3,
         occurredAt: new Date('2027-01-01T10:00:05Z'),
+        deleteAt: kind === 'scheduled' ? new Date('2027-01-31T10:00:05Z') : null,
       })),
     );
   });

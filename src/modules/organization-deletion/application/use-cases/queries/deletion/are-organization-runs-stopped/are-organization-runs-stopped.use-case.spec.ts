@@ -19,7 +19,10 @@ describe('AreOrganizationRunsStopped', () => {
   it('stops the runs from a scheduling until a newer cancellation, and for good once deleted', async () => {
     const memory = deletionMemory();
     const query = new AreOrganizationRunsStopped(memory.work);
-    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(1);
+    const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2027-01-01T10:00:00.000Z'),
+    );
     memory.states.set(atelierNord, scheduled.snapshot);
     await expect(query.execute({ organizationId: atelierNord })).resolves.toBe(true);
 

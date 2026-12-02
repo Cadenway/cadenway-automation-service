@@ -16,6 +16,12 @@ export interface OrganizationDeletionSnapshot {
    */
   readonly runsStopped: boolean;
 
+  /**
+   * The `deleteAt` of the scheduling that stopped the runs, while they are stopped and no tombstone
+   * is recorded; `null` otherwise.
+   */
+  readonly stopDeleteAt: Date | null;
+
   /** The tombstone: when the organization was deleted for good, `null` while it lives. */
   readonly deletedAt: Date | null;
 

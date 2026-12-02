@@ -61,14 +61,23 @@ Only while `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is on:
   `ignored`. A claimant reads the state again right before its action and gives its lease up
   without acting when the runs stopped meanwhile. A newer cancellation starts the runs again for
   the triggers that follow.
+- A missed cancellation never stops the runs for good. The state keeps the `deleteAt` of the
+  scheduling that stopped them (`stop_delete_at`); when a full scan of the tombstone export that
+  started a day or more after it finishes without a tombstone of the organization, its deletion was
+  cancelled or is no longer pending, and the runs start again for the triggers that follow. A
+  tombstone found later still applies, being final.
 - `organization.deleted.v1`, or a tombstone of the export, is final whatever the sequence applied:
   it stops the runs for good, records the tombstone, and every later deletion event of the
   organization is dropped.
-- Nothing is erased without a tombstone. The erasure ends only when a batch finds no waiting or
-  running job of the organization in the trigger and receipt queues, no row in `automation_runs`,
-  `automation_rules`, `automation_trigger_budget`, `idempotency_keys` and `event_versions`, and no
-  `failed` row (parked for good by the relay) in `outbox_events`; a running trigger job makes the
-  attempt fail and retry. Pending and sent outbox rows stay for the relay and the kit's retention.
+- Nothing is erased without a tombstone. The erasure ends only when a batch finds no job of the
+  organization in the trigger and receipt queues and their dead letters, and no row in
+  `automation_runs`, `automation_rules`, `automation_trigger_budget`, `idempotency_keys`,
+  `event_versions` and `outbox_events`. It erases outbox rows once the relay settled them (`sent`
+  or `failed`). While a trigger job of the organization runs or one of its outbox rows is `pending`
+  or `leased`, the attempt fails and retries. Its final pass looks for that open work first, then
+  again at the finished jobs, every table and the settled rows, so a job finishing or a row settled
+  during the pass is still erased. Job scans are bounded by the organization: by `group_id` in the
+  grouped trigger queue (the index of pg-boss on running grouped jobs), by the envelope elsewhere.
 - Each erasure attempt that starts pushes the next one back (5 minutes, doubling, at most 6 hours);
   each run of the recovery first resumes the due ones, longest due first, with a new job per attempt,
   so an erasure whose job was given up resumes, and one that keeps failing never starves the others.
@@ -84,12 +93,14 @@ occurrence key `erase:<attempt>`) and the processed event id commit together. Th
 by a transaction-scoped advisory lock of the organization, which exists before its row does: the
 deletion events and the recovery take it exclusive; the admission of a trigger, the enqueue of a
 fanout and the claim of an execution read the runs state under it shared, in their own transaction,
-so a deletion event applied meanwhile waits for them, and they see it once it commits. The erasure job removes 500 rows of one table, or 500 waiting jobs, per tenant
+so a deletion event applied meanwhile waits for them, and they see it once it commits. The erasure
+job removes 500 rows of one table, or 500 waiting jobs, per tenant
 transaction; a failed batch rolls back alone and the retry resumes from what is left.
 `automation.recover-deleted-organizations` runs every ten minutes: it first resumes up to 100 due
 erasures in one system transaction, then, whatever that did, reads each page outside any
 transaction and records its tombstones, their erasure jobs and the position reached in one system
-transaction, at most 20 pages per run.
+transaction, at most 20 pages per run. The page that finishes a full scan also releases, in its
+transaction, the stops whose `deleteAt` is a day or more before the start of the scan.
 
 ## Decisions
 

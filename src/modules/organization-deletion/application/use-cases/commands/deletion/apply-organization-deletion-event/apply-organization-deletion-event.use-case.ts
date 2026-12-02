@@ -39,7 +39,8 @@ export class ApplyOrganizationDeletionEvent {
       let next: OrganizationDeletion;
       switch (input.kind) {
         case 'scheduled':
-          [outcome, next] = current.schedule(input.deletionSequence);
+          if (input.deleteAt === null) throw new Error('A scheduling carries its deleteAt.');
+          [outcome, next] = current.schedule(input.deletionSequence, input.deleteAt);
           break;
         case 'cancelled':
           [outcome, next] = current.cancel(input.deletionSequence);

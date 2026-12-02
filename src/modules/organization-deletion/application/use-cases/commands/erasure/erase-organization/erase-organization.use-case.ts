@@ -18,7 +18,7 @@ import type { EraseOrganizationOutput } from './erase-organization.output.js';
  *
  * It erases nothing without the tombstone of the organization. It stops only when a batch finds
  * nothing left, never on a short batch, and fails while a trigger job of the organization still runs
- * (the retry erases what that job wrote), and starts no batch once its signal aborted. A failed batch
+ * or the relay has not settled one of its outbox rows (the retry erases what is left then), and starts no batch once its signal aborted. A failed batch
  * rolls back alone; the retry resumes from what is left, so a run after a crash, a second job or
  * a run after the end changes nothing more. It then records the end of
  * the erasure on the tombstone, which is kept for good.
@@ -49,7 +49,9 @@ export class EraseOrganization {
       if (batch.outcome === 'none-left') break;
       if (batch.outcome === 'busy') {
         // The job fails and its retry, or the next resumed attempt, finishes the erasure.
-        throw new Error('The erasure waits for the running trigger jobs of the organization.');
+        throw new Error(
+          'The erasure waits for running trigger jobs or unsettled outbox rows of the organization.',
+        );
       }
       batches += 1;
       rows += batch.rows;
