@@ -82,4 +82,21 @@ describe('EraseOrganization', () => {
     expect(eraseBatch).not.toHaveBeenCalled();
     expect(memory.states.get(atelierNord)?.erasedAt).toBeNull();
   });
+
+  it('fails without recording the end while trigger jobs of the organization still run', async () => {
+    const memory = deletionMemory();
+    const [, deleted] = OrganizationDeletion.initial(atelierNord).delete(2, deletedAt);
+    memory.states.set(atelierNord, deleted.snapshot);
+    const { adapter } = eraser([
+      { outcome: 'erased', table: 'automation_runs', rows: 4 },
+      { outcome: 'busy' },
+    ]);
+
+    await expect(
+      new EraseOrganization(memory.work, adapter, () => erasedAt).execute({
+        organizationId: atelierNord,
+      }),
+    ).rejects.toThrow('running trigger jobs');
+    expect(memory.states.get(atelierNord)?.erasedAt).toBeNull();
+  });
 });

@@ -17,7 +17,8 @@ import type { EraseOrganizationOutput } from './erase-organization.output.js';
  * tenant transaction of its own, and emits no event: no `automation.executed.v1` in particular.
  *
  * It erases nothing without the tombstone of the organization. It stops only when a batch finds
- * nothing left, never on a short batch, and starts no batch once its signal aborted. A failed batch
+ * nothing left, never on a short batch, and fails while a trigger job of the organization still runs
+ * (the retry erases what that job wrote), and starts no batch once its signal aborted. A failed batch
  * rolls back alone; the retry resumes from what is left, so a run after a crash, a second job or
  * a run after the end changes nothing more. It then records the end of
  * the erasure on the tombstone, which is kept for good.
@@ -46,6 +47,10 @@ export class EraseOrganization {
       input.signal?.throwIfAborted();
       const batch: OrganizationErasureBatch = await this.eraser.eraseBatch(organizationId);
       if (batch.outcome === 'none-left') break;
+      if (batch.outcome === 'busy') {
+        // The job fails and its retry, or the next resumed attempt, finishes the erasure.
+        throw new Error('The erasure waits for the running trigger jobs of the organization.');
+      }
       batches += 1;
       rows += batch.rows;
     }

@@ -32,13 +32,16 @@ describe('OrganizationDeletedOrganizations', () => {
     );
 
     await expect(source.page('this-page')).resolves.toEqual({
-      items: [
-        {
-          organizationId: '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50',
-          deletedAt: new Date('2026-11-20T03:00:00Z'),
-        },
-      ],
-      nextCursor: 'next-page',
+      outcome: 'page',
+      page: {
+        items: [
+          {
+            organizationId: '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50',
+            deletedAt: new Date('2026-11-20T03:00:00Z'),
+          },
+        ],
+        nextCursor: 'next-page',
+      },
     });
     expect(sign).toHaveBeenCalledWith('organization-service', {
       organizationId: null,
@@ -84,5 +87,14 @@ describe('OrganizationDeletedOrganizations', () => {
 
     await expect(source.page(null)).rejects.toThrow('unavailable');
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('reports a refused cursor apart from the other failures', async () => {
+    const refused = (): Response => Response.json({ code: 'request.invalid' }, { status: 400 });
+
+    await expect(fixture(refused()).source.page('stale')).resolves.toEqual({
+      outcome: 'cursor-rejected',
+    });
+    await expect(fixture(refused()).source.page(null)).rejects.toThrow('unavailable');
   });
 });

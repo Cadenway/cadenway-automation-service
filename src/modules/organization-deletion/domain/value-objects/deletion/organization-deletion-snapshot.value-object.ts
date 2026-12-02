@@ -21,5 +21,14 @@ export interface OrganizationDeletionSnapshot {
 
   /** When the erasure of its data finished, `null` before. */
   readonly erasedAt: Date | null;
+
+  /** How many erasure attempts started, `0` before the first. */
+  readonly erasureAttempts: number;
+
+  /**
+   * When the next erasure attempt is due: the tombstone time at first, pushed back by each attempt
+   * that starts; `null` while there is no tombstone.
+   */
+  readonly nextErasureAt: Date | null;
   // #endregion
 }

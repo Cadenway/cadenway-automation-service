@@ -11,9 +11,9 @@ import type { AreOrganizationRunsStoppedInput } from './are-organization-runs-st
  * `organization.deletion-scheduled.v1` until a newer `organization.deletion-cancelled.v1`, and for
  * good from `organization.deleted.v1` (the `x-consumers` entry of automation-service in
  * `asyncapi/organization-service.yaml`). It reads in the tenant transaction of the organization,
- * joining the one already open (the admission of a trigger, the claim of an execution), and holds
- * the state row `FOR SHARE` until that transaction commits, so a deletion event applied meanwhile
- * waits for it.
+ * joining the one already open (the admission of a trigger, the enqueue of a fanout, the claim of an
+ * execution), under the shared deletion lock of the organization until that transaction commits,
+ * even before any deletion event reached it, so a deletion event applied meanwhile waits for it.
  */
 export class AreOrganizationRunsStopped {
   // #region Constructor

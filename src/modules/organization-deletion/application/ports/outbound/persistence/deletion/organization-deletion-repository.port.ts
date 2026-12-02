@@ -4,18 +4,27 @@ import type { OrganizationDeletion } from '../../../../../domain/aggregates/dele
 export interface OrganizationDeletionRepository {
   // #region Methods
   /**
-   * Locks the state of the organization `FOR UPDATE`, creating its initial row first when no event
-   * reached it yet, so two deletion events of one organization apply one after the other.
+   * Takes the exclusive deletion lock of the organization for the transaction, then reads its state,
+   * creating the initial row first when no event reached it yet: two deletion events of one
+   * organization apply one after the other, and after the admissions, fanouts and claims that hold
+   * the shared lock.
    */
   lock(organizationId: string): Promise<OrganizationDeletion>;
 
   /**
-   * Reads the state, `null` when no event reached the organization. With `share`, holds it
-   * `FOR SHARE` until the commit, so a deletion event applied meanwhile waits for the reader.
+   * Reads the state, `null` when no event reached the organization. With `share`, first takes the
+   * shared deletion lock of the organization for the transaction, even when no row exists yet, so a
+   * deletion event applied meanwhile waits for the reader's commit.
    */
   find(organizationId: string, lock: 'share' | 'none'): Promise<OrganizationDeletion | null>;
 
   /** Writes a state read with `lock`. */
   save(state: OrganizationDeletion): Promise<void>;
+
+  /**
+   * Lists up to `limit` organizations deleted for good whose erasure has not finished and whose
+   * next attempt is due, the longest due first. Needs a system transaction: it spans organizations.
+   */
+  listDueErasures(limit: number): Promise<readonly string[]>;
   // #endregion
 }

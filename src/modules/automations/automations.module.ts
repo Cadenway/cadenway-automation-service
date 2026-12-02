@@ -118,9 +118,17 @@ function configuredActions(config: AppConfig): ReturnType<typeof availableAutoma
     },
     {
       provide: PgBossAutomationTriggerJobs,
-      inject: [TenantTransactionRunner, JobProducer],
-      useFactory: (runner: TenantTransactionRunner<DatabaseSchema>, producer: JobProducer) =>
-        new PgBossAutomationTriggerJobs(runner, producer),
+      inject: [TenantTransactionRunner, JobProducer, AreOrganizationRunsStopped],
+      useFactory: (
+        runner: TenantTransactionRunner<DatabaseSchema>,
+        producer: JobProducer,
+        runsStopped: AreOrganizationRunsStopped,
+      ) =>
+        new PgBossAutomationTriggerJobs(
+          runner,
+          producer,
+          new OrganizationDeletionActivityAdapter(runsStopped),
+        ),
     },
     {
       provide: TaskAutomationTriggerHandler,

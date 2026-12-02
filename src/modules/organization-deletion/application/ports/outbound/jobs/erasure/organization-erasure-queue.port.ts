@@ -2,9 +2,9 @@
 export interface OrganizationErasureQueue {
   // #region Methods
   /**
-   * Enqueues the erasure of the organization in the transaction, once per organization while its
-   * job is kept. Resolves `false` when the job already existed.
+   * Enqueues the erasure attempt `attempt` of the organization in the transaction, once per
+   * organization and attempt while its job is kept. Resolves `false` when the job already existed.
    */
-  enqueue(organizationId: string): Promise<boolean>;
+  enqueue(organizationId: string, attempt: number): Promise<boolean>;
   // #endregion
 }

@@ -23,10 +23,10 @@ proof of organization-service refuses an organization from the commit of its sch
 
 ## Owned tables
 
-| Table                            | Scope and data                                                                            |
-| -------------------------------- | ----------------------------------------------------------------------------------------- |
-| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped, tombstone and erasure end |
-| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export                          |
+| Table                            | Scope and data                                                                                                    |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped, tombstone, erasure attempts, next attempt and end |
+| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export and the full scan times                          |
 
 `organization_deletions` uses forced row-level security; the recovery writes it in system
 transactions. The tombstone is never removed.
@@ -64,27 +64,37 @@ Only while `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is on:
 - `organization.deleted.v1`, or a tombstone of the export, is final whatever the sequence applied:
   it stops the runs for good, records the tombstone, and every later deletion event of the
   organization is dropped.
-- Nothing is erased without a tombstone. The erasure ends only when a batch finds no job of the
-  organization in the trigger and receipt queues and no row in `automation_runs`,
-  `automation_rules`, `automation_trigger_budget`, `idempotency_keys` and `event_versions`;
-  `outbox_events` keeps its rows until the kit's retention removes them.
+- Nothing is erased without a tombstone. The erasure ends only when a batch finds no waiting or
+  running job of the organization in the trigger and receipt queues, no row in `automation_runs`,
+  `automation_rules`, `automation_trigger_budget`, `idempotency_keys` and `event_versions`, and no
+  `failed` row (parked for good by the relay) in `outbox_events`; a running trigger job makes the
+  attempt fail and retry. Pending and sent outbox rows stay for the relay and the kit's retention.
+- Each erasure attempt that starts pushes the next one back (5 minutes, doubling, at most 6 hours);
+  each run of the recovery first resumes the due ones, longest due first, with a new job per attempt,
+  so an erasure whose job was given up resumes, and one that keeps failing never starves the others.
+- Between full scans the recovery goes on from the stored cursor; a full scan from the first page
+  starts when the last one began a day ago or more, and at once when organization-service refuses the
+  stored cursor.
 
 ## Transactions
 
 Each deletion event applies in the tenant transaction the kit's deduplicator opens for it: the
-state, the erasure job of a final deletion (`automation.erase-organization`, occurrence key
-`erase`) and the processed event id commit together. The runs state is read in the tenant
-transaction of the admission or of the claim, `FOR SHARE`, so a deletion event applied meanwhile
-waits for it. The erasure job removes 500 rows of one table, or 500 waiting jobs, per tenant
+state, the first erasure attempt and its job of a final deletion (`automation.erase-organization`,
+occurrence key `erase:<attempt>`) and the processed event id commit together. The state is fenced
+by a transaction-scoped advisory lock of the organization, which exists before its row does: the
+deletion events and the recovery take it exclusive; the admission of a trigger, the enqueue of a
+fanout and the claim of an execution read the runs state under it shared, in their own transaction,
+so a deletion event applied meanwhile waits for them, and they see it once it commits. The erasure job removes 500 rows of one table, or 500 waiting jobs, per tenant
 transaction; a failed batch rolls back alone and the retry resumes from what is left.
-`automation.recover-deleted-organizations` runs every ten minutes: it reads each page outside any
-transaction, then records its tombstones, their erasure jobs and the next cursor in one system
+`automation.recover-deleted-organizations` runs every ten minutes: it first resumes up to 100 due
+erasures in one system transaction, then, whatever that did, reads each page outside any
+transaction and records its tombstones, their erasure jobs and the position reached in one system
 transaction, at most 20 pages per run.
 
 ## Decisions
 
 - The erasure and recovery workers are registered whatever the switch says, so turning it off
   never strands a started erasure; the recovery schedule exists only while it is on.
-- The cursor is stored only when a page has a next one, so the last page is read again at the next
-  run, harmlessly.
+- The cursor moves only to a page's next one, so the last page is read again at the next run,
+  harmlessly. A tombstone can commit behind the stored cursor, hence the daily full scan.
 - Enabling the deletion requires `ORGANIZATION_SERVICE_URL` and `INTERNAL_TOKEN_PRIVATE_JWK`.

@@ -9,7 +9,7 @@ const occurredAt = new Date('2027-01-01T10:00:05.000Z');
 describe('ApplyOrganizationDeletionEvent', () => {
   it('stops the runs at a scheduling and starts them again at its cancellation, by deletionSequence', async () => {
     const memory = deletionMemory();
-    const apply = new ApplyOrganizationDeletionEvent(memory.work);
+    const apply = new ApplyOrganizationDeletionEvent(memory.work, () => occurredAt);
 
     await expect(
       apply.execute({
@@ -37,7 +37,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
 
   it('ignores a scheduling that arrives after its own cancellation', async () => {
     const memory = deletionMemory();
-    const apply = new ApplyOrganizationDeletionEvent(memory.work);
+    const apply = new ApplyOrganizationDeletionEvent(memory.work, () => occurredAt);
 
     await apply.execute({
       kind: 'cancelled',
@@ -63,7 +63,7 @@ describe('ApplyOrganizationDeletionEvent', () => {
     const memory = deletionMemory();
     const [, scheduled] = OrganizationDeletion.initial(atelierNord).schedule(9);
     memory.states.set(atelierNord, scheduled.snapshot);
-    const apply = new ApplyOrganizationDeletionEvent(memory.work);
+    const apply = new ApplyOrganizationDeletionEvent(memory.work, () => occurredAt);
 
     await expect(
       apply.execute({
@@ -79,13 +79,13 @@ describe('ApplyOrganizationDeletionEvent', () => {
       deletedAt: occurredAt,
       erasedAt: null,
     });
-    // While the erasure is unfinished, a dropped event enqueues it again, a no-op while kept.
     for (const kind of ['scheduled', 'cancelled', 'deleted'] as const) {
       await expect(
         apply.execute({ kind, organizationId: atelierNord, deletionSequence: 12, occurredAt }),
       ).resolves.toEqual({ outcome: 'dropped', erasureEnqueued: false });
     }
     expect(memory.states.get(atelierNord)?.deletedAt).toEqual(occurredAt);
-    expect([...memory.erasures]).toEqual([atelierNord]);
+    expect(memory.erasures).toEqual([`${atelierNord}:1`]);
+    expect(memory.states.get(atelierNord)?.erasureAttempts).toBe(1);
   });
 });

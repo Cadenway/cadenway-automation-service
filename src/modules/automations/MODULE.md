@@ -133,7 +133,8 @@ without an automatic replay.
   action does not.
 - While the organization-deletion module reports the runs of an organization as stopped (from the
   scheduling of its deletion until a newer cancellation, and for good once deleted), a Task
-  trigger is acknowledged without a fanout job, a queued page fans out nothing and a queued action
+  trigger is acknowledged without a fanout job, a queued page fans out nothing (the enqueue
+  transaction reads the state again under the shared deletion lock) and a queued action
   claims nothing and completes `ignored`. A claimant reads the state again before its action and
   gives its lease up without acting when the runs stopped meanwhile.
 - A rule's delegation is recorded from the authenticated creator. The receiving service checks

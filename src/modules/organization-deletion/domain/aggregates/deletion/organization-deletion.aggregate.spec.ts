@@ -87,6 +87,8 @@ describe('OrganizationDeletion', () => {
         runsStopped: false,
         deletedAt: null,
         erasedAt: null,
+        erasureAttempts: 0,
+        nextErasureAt: null,
       }),
     ).toThrow(OrganizationDeletionError);
     expect(() =>
@@ -96,6 +98,19 @@ describe('OrganizationDeletion', () => {
         runsStopped: false,
         deletedAt,
         erasedAt: null,
+        erasureAttempts: 0,
+        nextErasureAt: deletedAt,
+      }),
+    ).toThrow(OrganizationDeletionError);
+    expect(() =>
+      OrganizationDeletion.restore({
+        organizationId: atelierNord,
+        appliedSequence: 3,
+        runsStopped: true,
+        deletedAt,
+        erasedAt: null,
+        erasureAttempts: -1,
+        nextErasureAt: null,
       }),
     ).toThrow(OrganizationDeletionError);
     expect(() =>
@@ -105,7 +120,35 @@ describe('OrganizationDeletion', () => {
         runsStopped: true,
         deletedAt: null,
         erasedAt: deletedAt,
+        erasureAttempts: 0,
+        nextErasureAt: null,
       }),
     ).toThrow(OrganizationDeletionError);
+  });
+
+  it('pushes each erasure attempt back further, and only for an unfinished erasure', () => {
+    const [, deleted] = OrganizationDeletion.initial(atelierNord).delete(2, deletedAt);
+    expect(deleted.snapshot).toMatchObject({ erasureAttempts: 0, nextErasureAt: deletedAt });
+    const now = new Date('2027-01-01T11:00:00.000Z');
+
+    const first = deleted.startErasureAttempt(now);
+    const second = first.startErasureAttempt(now);
+    const many = Array.from({ length: 20 }).reduce<OrganizationDeletion>(
+      (state) => state.startErasureAttempt(now),
+      second,
+    );
+
+    expect(first.snapshot).toMatchObject({
+      erasureAttempts: 1,
+      nextErasureAt: new Date('2027-01-01T11:05:00.000Z'),
+    });
+    expect(second.snapshot.nextErasureAt).toEqual(new Date('2027-01-01T11:10:00.000Z'));
+    expect(many.snapshot.nextErasureAt).toEqual(new Date('2027-01-01T17:00:00.000Z'));
+    expect(() => OrganizationDeletion.initial(atelierNord).startErasureAttempt(now)).toThrow(
+      OrganizationDeletionError,
+    );
+    expect(() => first.finishErasure(now).startErasureAttempt(now)).toThrow(
+      OrganizationDeletionError,
+    );
   });
 });

@@ -1,6 +1,7 @@
 import type { TransactionDatabase } from '@cadenway/nest-common/database';
 import { sql } from 'drizzle-orm';
 
+import type { DeletionRecoveryPosition } from '../../../../../application/models/recovery/deletion-recovery-position.model.js';
 import type { DeletionRecoveryCursor } from '../../../../../application/ports/outbound/persistence/recovery/deletion-recovery-cursor.port.js';
 import { organizationDeletionRecovery } from '../../schemas/recovery/organization-deletion-recovery.schema.js';
 
@@ -12,22 +13,27 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
   // #endregion
 
   // #region Methods
-  /** Reads the stored cursor, `null` before the first stored page. */
-  public async read(): Promise<string | null> {
+  /** Reads the stored position, `null` before the first stored page. */
+  public async read(): Promise<DeletionRecoveryPosition | null> {
     const [row] = await this.db
-      .select({ cursor: organizationDeletionRecovery.cursor })
+      .select({
+        cursor: organizationDeletionRecovery.cursor,
+        fullScanStartedAt: organizationDeletionRecovery.fullScanStartedAt,
+        lastFullScanAt: organizationDeletionRecovery.lastFullScanAt,
+      })
       .from(organizationDeletionRecovery);
-    return row?.cursor ?? null;
+    return row ?? null;
   }
 
-  /** Stores the cursor, inserting the row the first time. */
-  public async save(cursor: string): Promise<void> {
+  /** Stores the position, inserting the row the first time. */
+  public async save(position: DeletionRecoveryPosition): Promise<void> {
+    const { cursor, fullScanStartedAt, lastFullScanAt } = position;
     await this.db
       .insert(organizationDeletionRecovery)
-      .values({ singleton: true, cursor })
+      .values({ singleton: true, cursor, fullScanStartedAt, lastFullScanAt })
       .onConflictDoUpdate({
         target: organizationDeletionRecovery.singleton,
-        set: { cursor, updatedAt: sql`now()` },
+        set: { cursor, fullScanStartedAt, lastFullScanAt, updatedAt: sql`now()` },
       });
   }
   // #endregion

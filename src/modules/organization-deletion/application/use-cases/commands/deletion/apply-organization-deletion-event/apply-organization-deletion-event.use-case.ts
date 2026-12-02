@@ -12,15 +12,20 @@ import type { ApplyOrganizationDeletionEventOutput } from './apply-organization-
  * Applies a deletion event of organization-service to the deletion state of its organization, in
  * the tenant transaction the deduplicator of the kit opened for the event: the state row is locked,
  * the transition of `OrganizationDeletion` decides by `deletionSequence`, and a final deletion
- * records the tombstone and enqueues the erasure job in the same transaction, so the tombstone, the
- * job and the processed event id commit together or not at all. A final deletion that finds the
- * tombstone of a still unfinished erasure enqueues the job again (a no-op while its row is kept),
- * so a redelivery heals a lost job. Idempotent: a redelivered event finds its sequence applied.
+ * records the tombstone, starts the first erasure attempt and enqueues its job in the same
+ * transaction, so the tombstone, the job and the processed event id commit together or not at all.
+ * The state is held under the exclusive deletion lock of the organization, so the state change waits
+ * for the admissions, fanouts and claims that read it under the shared one. An erasure whose job is
+ * lost or given up is resumed by `ResumeOrganizationErasures`. Idempotent: a redelivered event finds
+ * its sequence applied or the tombstone recorded.
  */
 export class ApplyOrganizationDeletionEvent {
   // #region Constructor
-  /** Takes the unit of work of the deletion state. */
-  public constructor(private readonly work: OrganizationDeletionUnitOfWork) {}
+  /** Takes the unit of work of the deletion state and the clock. */
+  public constructor(
+    private readonly work: OrganizationDeletionUnitOfWork,
+    private readonly now: () => Date,
+  ) {}
   // #endregion
 
   // #region Methods
@@ -43,10 +48,17 @@ export class ApplyOrganizationDeletionEvent {
           [outcome, next] = current.delete(input.deletionSequence, input.occurredAt);
           break;
       }
-      if (outcome === 'applied') await store.deletions.save(next);
-      const erasureEnqueued: boolean = next.awaitsErasure()
-        ? await store.erasures.enqueue(input.organizationId)
-        : false;
+      if (outcome !== 'applied') return { outcome, erasureEnqueued: false };
+      if (!next.awaitsErasure()) {
+        await store.deletions.save(next);
+        return { outcome, erasureEnqueued: false };
+      }
+      const attempt: OrganizationDeletion = next.startErasureAttempt(this.now());
+      await store.deletions.save(attempt);
+      const erasureEnqueued: boolean = await store.erasures.enqueue(
+        input.organizationId,
+        attempt.snapshot.erasureAttempts,
+      );
       return { outcome, erasureEnqueued };
     });
   }

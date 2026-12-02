@@ -1,5 +1,6 @@
 import type { TransactionDatabase } from '@cadenway/nest-common/database';
-import { eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, isNull, lte, sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 
 import type { OrganizationDeletionRepository } from '../../../../../application/ports/outbound/persistence/deletion/organization-deletion-repository.port.js';
 import { OrganizationDeletion } from '../../../../../domain/aggregates/deletion/organization-deletion.aggregate.js';
@@ -16,13 +17,26 @@ function toState(row: OrganizationDeletionRow): OrganizationDeletion {
     runsStopped: row.runsStopped,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
+    erasureAttempts: row.erasureAttempts,
+    nextErasureAt: row.nextErasureAt,
   });
+}
+
+/**
+ * The key of the transaction-scoped advisory lock of the deletion state of an organization, a
+ * 64-bit hash of a name this service alone uses: it exists before any row of the organization, so
+ * the first deletion event and the writers that run before it serialize too. A hash collision only
+ * serializes two organizations more than needed.
+ */
+function lockKey(organizationId: string): SQL {
+  return sql`hashtextextended(${`automation-service:organization-deletion:${organizationId}`}, 0)`;
 }
 
 /**
  * `OrganizationDeletionRepository` on Drizzle, bound to one transaction: a tenant one, where
  * row-level security limits the rows to the organization of the context, or a system one for the
- * recovery. Every statement filters on the organization explicitly.
+ * recovery and the resumption of the erasures. Every statement on one organization filters on it
+ * explicitly.
  */
 export class DrizzleOrganizationDeletionRepository implements OrganizationDeletionRepository {
   // #region Constructor
@@ -31,8 +45,9 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
   // #endregion
 
   // #region Methods
-  /** Inserts the initial row when missing, then locks it. */
+  /** Takes the exclusive advisory lock, inserts the initial row when missing, then locks it. */
   public async lock(organizationId: string): Promise<OrganizationDeletion> {
+    await this.db.execute(sql`select pg_advisory_xact_lock(${lockKey(organizationId)})`);
     await this.db
       .insert(organizationDeletions)
       .values({ organizationId })
@@ -46,26 +61,61 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
     return toState(row);
   }
 
-  /** Reads the state, `FOR SHARE` when asked. */
+  /** Reads the state, after the shared advisory lock when asked. */
   public async find(
     organizationId: string,
     lock: 'share' | 'none',
   ): Promise<OrganizationDeletion | null> {
-    const query = this.db
+    if (lock === 'share') {
+      await this.db.execute(sql`select pg_advisory_xact_lock_shared(${lockKey(organizationId)})`);
+    }
+    const [row] = await this.db
       .select()
       .from(organizationDeletions)
       .where(eq(organizationDeletions.organizationId, organizationId));
-    const [row] = lock === 'share' ? await query.for('share') : await query;
     return row === undefined ? null : toState(row);
   }
 
   /** Writes the state of a locked row. */
   public async save(state: OrganizationDeletion): Promise<void> {
-    const { organizationId, appliedSequence, runsStopped, deletedAt, erasedAt } = state.snapshot;
+    const {
+      organizationId,
+      appliedSequence,
+      runsStopped,
+      deletedAt,
+      erasedAt,
+      erasureAttempts,
+      nextErasureAt,
+    } = state.snapshot;
     await this.db
       .update(organizationDeletions)
-      .set({ appliedSequence, runsStopped, deletedAt, erasedAt, updatedAt: sql`now()` })
+      .set({
+        appliedSequence,
+        runsStopped,
+        deletedAt,
+        erasedAt,
+        erasureAttempts,
+        nextErasureAt,
+        updatedAt: sql`now()`,
+      })
       .where(eq(organizationDeletions.organizationId, organizationId));
+  }
+
+  /** Reads the due, unfinished erasures through `organization_deletions_due_erasure_idx`. */
+  public async listDueErasures(limit: number): Promise<readonly string[]> {
+    const rows = await this.db
+      .select({ organizationId: organizationDeletions.organizationId })
+      .from(organizationDeletions)
+      .where(
+        and(
+          isNotNull(organizationDeletions.deletedAt),
+          isNull(organizationDeletions.erasedAt),
+          lte(organizationDeletions.nextErasureAt, sql`statement_timestamp()`),
+        ),
+      )
+      .orderBy(asc(organizationDeletions.nextErasureAt), asc(organizationDeletions.organizationId))
+      .limit(limit);
+    return rows.map((row) => row.organizationId);
   }
   // #endregion
 }

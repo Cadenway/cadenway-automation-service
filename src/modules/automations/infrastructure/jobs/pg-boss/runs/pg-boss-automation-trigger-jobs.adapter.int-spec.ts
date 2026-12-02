@@ -85,7 +85,9 @@ describe('Automation trigger jobs', () => {
       ],
     }).compile();
     await runtime.init();
-    jobs = new PgBossAutomationTriggerJobs(runner, runtime.get(JobProducer));
+    jobs = new PgBossAutomationTriggerJobs(runner, runtime.get(JobProducer), {
+      areRunsStopped: () => Promise.resolve(false),
+    });
   });
 
   afterAll(async () => {

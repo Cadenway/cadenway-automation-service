@@ -2,7 +2,7 @@ import { ListDeletedOrganizationsInternalResponse } from '@cadenway/contracts/va
 import type { InternalTokenSigner } from '@cadenway/nest-common';
 import { assertNoActiveTransaction } from '@cadenway/nest-common/database';
 
-import type { DeletedOrganizationPage } from '../../../application/models/recovery/deleted-organization-page.model.js';
+import type { DeletedOrganizationsRead } from '../../../application/models/recovery/deleted-organizations-read.model.js';
 import type { DeletedOrganizationsSource } from '../../../application/ports/outbound/organizations/recovery/deleted-organizations-source.port.js';
 
 /**
@@ -43,7 +43,8 @@ interface Connection {
  * `DeletedOrganizationsSource` on `GET /internal/v1/deleted-organizations` of organization-service
  * (`listDeletedOrganizationsInternal`), with an internal token of the issuer `automation-service`,
  * the actor `{ type: 'system', id: 'automation-service' }`, no organization and no scope, as the
- * operation requires. The response is validated against the contract and capped in size; any other
+ * operation requires. The response is validated against the contract and capped in size. A `400`
+ * to a page asked with a cursor resolves `cursor-rejected`; any other
  * answer, a timeout or a signing failure fails the read without echoing upstream data, and the
  * recovery tries again at its next run.
  */
@@ -58,9 +59,10 @@ export class OrganizationDeletedOrganizations implements DeletedOrganizationsSou
 
   // #region Methods
   /** Reads one page of tombstones after the cursor. */
-  public async page(cursor: string | null): Promise<DeletedOrganizationPage> {
+  public async page(cursor: string | null): Promise<DeletedOrganizationsRead> {
     assertNoActiveTransaction();
     const { origin, signer } = this.connection;
+    let cursorRejected: boolean = false;
     try {
       const token = await signer.sign('organization-service', {
         organizationId: null,
@@ -80,17 +82,23 @@ export class OrganizationDeletedOrganizations implements DeletedOrganizationsSou
       if (response.status === 200 && mediaType === 'application/json') {
         const page = ListDeletedOrganizationsInternalResponse.parse(await readBody(response));
         return {
-          items: page.items.map((item) => ({
-            organizationId: item.organizationId.toLowerCase(),
-            deletedAt: new Date(item.deletedAt),
-          })),
-          nextCursor: page.nextCursor,
+          outcome: 'page',
+          page: {
+            items: page.items.map((item) => ({
+              organizationId: item.organizationId.toLowerCase(),
+              deletedAt: new Date(item.deletedAt),
+            })),
+            nextCursor: page.nextCursor,
+          },
         };
       }
+      // `400 request.invalid` is the answer to a cursor organization-service no longer accepts.
+      cursorRejected = cursor !== null && response.status === 400;
       void response.body?.cancel().catch(() => undefined);
     } catch {
       // Upstream and signing errors can contain credential or response data.
     }
+    if (cursorRejected) return { outcome: 'cursor-rejected' };
     throw new Error('The deleted organizations export is unavailable.');
   }
   // #endregion

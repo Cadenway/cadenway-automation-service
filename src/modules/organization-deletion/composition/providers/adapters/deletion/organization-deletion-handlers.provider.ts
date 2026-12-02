@@ -10,6 +10,7 @@ import {
   AUTOMATION_RECOVER_DELETED_ORGANIZATIONS_QUEUE,
 } from '../../../../../../config/job-queues.js';
 import { ApplyOrganizationDeletionEvent } from '../../../../application/use-cases/commands/deletion/apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
+import { ResumeOrganizationErasures } from '../../../../application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
 import { EraseOrganization } from '../../../../application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { EraseOrganizationHandler } from '../../../../presentation/jobs/handlers/erasure/erase-organization.handler.js';
@@ -51,16 +52,24 @@ export const organizationDeletionHandlers: readonly FactoryProvider[] = [
   },
   {
     provide: RecoverDeletedOrganizationsHandler,
-    inject: [JobWorkerRegistry, JobScheduler, RecoverDeletedOrganizations, CONFIG],
+    inject: [
+      JobWorkerRegistry,
+      JobScheduler,
+      ResumeOrganizationErasures,
+      RecoverDeletedOrganizations,
+      CONFIG,
+    ],
     useFactory: (
       workers: JobWorkerRegistry,
       scheduler: JobScheduler,
+      resume: ResumeOrganizationErasures,
       recover: RecoverDeletedOrganizations,
       config: AppConfig,
     ): RecoverDeletedOrganizationsHandler =>
       new RecoverDeletedOrganizationsHandler(
         workers,
         scheduler,
+        resume,
         recover,
         AUTOMATION_RECOVER_DELETED_ORGANIZATIONS_QUEUE.name,
         config.AUTOMATION_ORGANIZATION_DELETION_ENABLED,

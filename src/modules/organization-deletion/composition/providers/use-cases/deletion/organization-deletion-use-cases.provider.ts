@@ -10,6 +10,7 @@ import {
 import type { DeletedOrganizationsSource } from '../../../../application/ports/outbound/organizations/recovery/deleted-organizations-source.port.js';
 import type { OrganizationDeletionUnitOfWork } from '../../../../application/ports/outbound/transactions/deletion/organization-deletion-unit-of-work.port.js';
 import { ApplyOrganizationDeletionEvent } from '../../../../application/use-cases/commands/deletion/apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
+import { ResumeOrganizationErasures } from '../../../../application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
 import { EraseOrganization } from '../../../../application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
 import { AreOrganizationRunsStopped } from '../../../../application/use-cases/queries/deletion/are-organization-runs-stopped/are-organization-runs-stopped.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
@@ -43,7 +44,13 @@ export const organizationDeletionUseCases: readonly FactoryProvider[] = [
     provide: ApplyOrganizationDeletionEvent,
     inject: [ORGANIZATION_DELETION_UNIT_OF_WORK],
     useFactory: (work: OrganizationDeletionUnitOfWork): ApplyOrganizationDeletionEvent =>
-      new ApplyOrganizationDeletionEvent(work),
+      new ApplyOrganizationDeletionEvent(work, () => new Date()),
+  },
+  {
+    provide: ResumeOrganizationErasures,
+    inject: [ORGANIZATION_DELETION_UNIT_OF_WORK],
+    useFactory: (work: OrganizationDeletionUnitOfWork): ResumeOrganizationErasures =>
+      new ResumeOrganizationErasures(work, () => new Date()),
   },
   {
     provide: EraseOrganization,
@@ -66,7 +73,7 @@ export const organizationDeletionUseCases: readonly FactoryProvider[] = [
       config: AppConfig,
     ): Promise<RecoverDeletedOrganizations> => {
       if (!config.AUTOMATION_ORGANIZATION_DELETION_ENABLED) {
-        return new RecoverDeletedOrganizations(work, disabledSource);
+        return new RecoverDeletedOrganizations(work, disabledSource, () => new Date());
       }
       const { ORGANIZATION_SERVICE_URL: origin, INTERNAL_TOKEN_PRIVATE_JWK: privateJwk } = config;
       if (origin === undefined || privateJwk === undefined) {
@@ -79,6 +86,7 @@ export const organizationDeletionUseCases: readonly FactoryProvider[] = [
       return new RecoverDeletedOrganizations(
         work,
         new OrganizationDeletedOrganizations({ origin, signer }),
+        () => new Date(),
       );
     },
   },

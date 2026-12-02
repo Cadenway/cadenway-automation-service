@@ -22,6 +22,12 @@ import type { OrganizationDeletionSnapshot } from '../../value-objects/deletion/
  */
 export class OrganizationDeletion {
   // #region Properties
+  /** Delay before the attempt that follows the first one, in milliseconds. */
+  private static readonly firstRetryMs: number = 5 * 60 * 1_000;
+
+  /** Longest delay between two erasure attempts, in milliseconds. */
+  private static readonly lastRetryMs: number = 6 * 60 * 60 * 1_000;
+
   /** The state, as stored. */
   public readonly snapshot: OrganizationDeletionSnapshot;
   // #endregion
@@ -38,6 +44,12 @@ export class OrganizationDeletion {
     if (snapshot.erasedAt !== null && snapshot.deletedAt === null) {
       throw new OrganizationDeletionError('invalid-state');
     }
+    if (!Number.isInteger(snapshot.erasureAttempts) || snapshot.erasureAttempts < 0) {
+      throw new OrganizationDeletionError('invalid-state');
+    }
+    if ((snapshot.nextErasureAt === null) !== (snapshot.deletedAt === null)) {
+      throw new OrganizationDeletionError('invalid-state');
+    }
     this.snapshot = snapshot;
   }
   // #endregion
@@ -51,6 +63,8 @@ export class OrganizationDeletion {
       runsStopped: false,
       deletedAt: null,
       erasedAt: null,
+      erasureAttempts: 0,
+      nextErasureAt: null,
     });
   }
 
@@ -100,8 +114,28 @@ export class OrganizationDeletion {
         appliedSequence: Math.max(this.snapshot.appliedSequence, sequence ?? 0),
         runsStopped: true,
         deletedAt: at,
+        nextErasureAt: at,
       }),
     ];
+  }
+
+  /**
+   * Starts an erasure attempt at `now`: counts it and pushes the next attempt back by a delay that
+   * doubles with each attempt (5 minutes, then 10, 20 and so on, at most 6 hours), so an erasure that
+   * keeps failing never holds up the others. It needs the tombstone and an unfinished erasure.
+   */
+  public startErasureAttempt(now: Date): OrganizationDeletion {
+    if (!this.awaitsErasure()) throw new OrganizationDeletionError('not-deleted');
+    const { erasureAttempts } = this.snapshot;
+    const delayMs: number = Math.min(
+      OrganizationDeletion.firstRetryMs * 2 ** Math.min(erasureAttempts, 16),
+      OrganizationDeletion.lastRetryMs,
+    );
+    return new OrganizationDeletion({
+      ...this.snapshot,
+      erasureAttempts: erasureAttempts + 1,
+      nextErasureAt: new Date(now.getTime() + delayMs),
+    });
   }
 
   /** Records the end of the erasure; it needs the tombstone. */
