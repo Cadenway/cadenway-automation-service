@@ -167,26 +167,43 @@ describe('RecoverDeletedOrganizations', () => {
       scanStartedAt: hourAgo,
       cursor: null,
       exported: false,
+      confirmedAfter: null,
     });
 
-    memory.reconciliation = { scanStartedAt: hourAgo, cursor: 'p3', exported: false };
+    memory.reconciliation = {
+      scanStartedAt: hourAgo,
+      cursor: 'p3',
+      exported: false,
+      confirmedAfter: null,
+    };
     await recover.execute();
     expect(memory.reconciliation).toEqual({
       scanStartedAt: hourAgo,
       cursor: 'p3',
       exported: false,
+      confirmedAfter: null,
     });
   });
 
   it('replaces a due reconciliation with the one of a newer full scan, from the first page', async () => {
     const memory = deletionMemory();
     memory.position = { cursor: 'c1', fullScanStartedAt: null, lastFullScanAt: twoDaysAgo };
-    memory.reconciliation = { scanStartedAt: twoDaysAgo, cursor: 'p3', exported: true };
+    memory.reconciliation = {
+      scanStartedAt: twoDaysAgo,
+      cursor: 'p3',
+      exported: true,
+      confirmedAfter: null,
+    };
     const { adapter } = source({ first: { items: [], nextCursor: null } });
 
     await new RecoverDeletedOrganizations(memory.work, adapter, () => now).execute();
 
-    expect(memory.reconciliation).toEqual({ scanStartedAt: now, cursor: null, exported: false });
+    expect(memory.reconciliation).toEqual({
+      scanStartedAt: now,
+      cursor: null,
+      exported: false,
+      confirmedAfter: null,
+    });
   });
   it('stops after twenty pages and reads no page once its signal aborted', async () => {
     const memory = deletionMemory();

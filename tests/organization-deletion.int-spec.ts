@@ -59,6 +59,8 @@ const newerStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ec0';
 const unconfirmedStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ed0';
 /** A stop confirmed while an overlapping run finishes a newer full scan. */
 const overlappedStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ee0';
+/** A stop that sorts after two thousand others, confirmed by a later run. */
+const lateStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ef0';
 /** An organization whose erasure job was given up, then resumed. */
 const abandonedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e60';
 /** Camille Martin (CM), author of every rule of the spec. */
@@ -1107,6 +1109,48 @@ describe('organization deletion with PostgreSQL and NATS', () => {
         pendingPages.clear();
         for (const [cursor, page] of saved) pendingPages.set(cursor, page);
       }
+    });
+
+    it('confirms the stops twenty lookups per run, going on after the last organization confirmed', async () => {
+      // Two thousand stops the lookup does not know or leaves unchanged sort before the late one.
+      await query(
+        `insert into organization_deletions (organization_id, applied_sequence, runs_stopped, stop_delete_at)
+         select ('01938f6e-6d1a-7c3e-9a51-' || lpad(to_hex(n), 12, '0'))::uuid, 3, true,
+                now() + interval '20 days'
+           from generate_series(1, 2000) as n`,
+      );
+      const unchanged = '01938f6e-6d1a-7c3e-9a51-000000000001';
+      lookupStates.set(unchanged, { status: 'active', deletionSequence: 2, pendingDeletion: null });
+      await stopRuns(lateStop, 1);
+      lookupStates.set(lateStop, { status: 'active', deletionSequence: 2, pendingDeletion: null });
+      await fullScan();
+      lookupCalls.length = 0;
+      const reconcile = service().get(ReconcileOrganizationDeletionStops);
+
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'in-progress',
+        released: 0,
+      });
+      expect(lookupCalls).toHaveLength(20);
+      expect(
+        await query(
+          `select reconciliation_confirmed_after as confirmed, reconciliation_exported as exported
+             from organization_deletion_recovery`,
+        ),
+      ).toEqual([{ confirmed: '01938f6e-6d1a-7c3e-9a51-0000000007d0', exported: true }]);
+      expect(await stopOf(lateStop)).toMatchObject([{ applied_sequence: 1, runs_stopped: true }]);
+      expect(await stopOf(unchanged)).toMatchObject([{ applied_sequence: 3, runs_stopped: true }]);
+
+      lookupCalls.length = 0;
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'complete',
+        released: 1,
+      });
+      expect(lookupCalls).toHaveLength(1);
+      expect(lookupCalls[0]?.ids).toContain(lateStop);
+      expect(lookupCalls[0]?.ids).not.toContain(unchanged);
+      expect(await stopOf(lateStop)).toMatchObject([{ applied_sequence: 2, runs_stopped: false }]);
+      expect(await due()).toEqual(notDue);
     });
   });
 });

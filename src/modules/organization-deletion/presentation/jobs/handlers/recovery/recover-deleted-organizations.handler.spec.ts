@@ -73,13 +73,16 @@ describe('RecoverDeletedOrganizationsHandler', () => {
     expect(execute).toHaveBeenCalledOnce();
   });
 
-  it('reconciles no stop when the read of the tombstones fails', async () => {
+  it('goes on with a reconciliation already due when the read of the tombstones fails, then fails', async () => {
     const { handler, execute, reconcile } = fixture(true);
     execute.mockRejectedValueOnce(new Error('The deleted organizations export is unavailable.'));
 
     await expect(handler.handle(job(null))).rejects.toThrow('unavailable');
 
-    expect(reconcile).not.toHaveBeenCalled();
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(execute.mock.invocationCallOrder[0]).toBeLessThan(
+      reconcile.mock.invocationCallOrder[0] ?? 0,
+    );
   });
 
   it('completes the job when the reconciliation is unavailable, leaving it due', async () => {

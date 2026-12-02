@@ -14,5 +14,11 @@ export interface StopReconciliationPosition {
 
   /** Whether the pending-deletion export was read to `nextCursor: null` for this reconciliation. */
   readonly exported: boolean;
+
+  /**
+   * The last organization whose stop step 2 confirmed, by ascending organization, `null` before the
+   * first batch; set only once the export was read to its end.
+   */
+  readonly confirmedAfter: string | null;
   // #endregion
 }

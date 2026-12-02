@@ -137,7 +137,7 @@ export function deletionMemory(): DeletionMemory {
             reconciliation === null ||
             reconciliation.scanStartedAt.getTime() < scanStartedAt.getTime()
           ) {
-            reconciliation = { scanStartedAt, cursor: null, exported: false };
+            reconciliation = { scanStartedAt, cursor: null, exported: false, confirmedAfter: null };
           }
           return Promise.resolve();
         },

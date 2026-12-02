@@ -26,10 +26,10 @@ proof of organization-service refuses an organization from the commit of its sch
 
 ## Owned tables
 
-| Table                            | Scope and data                                                                                                                                                                                      |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped with their `deleteAt`, terminal fence, last reconciliation whose export listed it, tombstone, erasure attempts, next attempt and end |
-| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export, the full scan times, and the reconciliation due (its scan, its cursor in the pending-deletion export, whether that export ended)  |
+| Table                            | Scope and data                                                                                                                                                                                                                      |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `organization_deletions`         | Organization, highest applied `deletionSequence`, runs stopped with their `deleteAt`, terminal fence, last reconciliation whose export listed it, tombstone, erasure attempts, next attempt and end                                 |
+| `organization_deletion_recovery` | One row without organization: the cursor of the tombstone export, the full scan times, and the reconciliation due (its scan, its cursor in the pending-deletion export, whether that export ended, the last organization confirmed) |
 
 `organization_deletions` uses forced row-level security; the recovery writes it in system
 transactions. The tombstone is never removed.
@@ -89,8 +89,9 @@ Only while `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is on:
   of `0007` requires since the table exists: there is no stop without `deleteAt` to reconcile.
 - A reconciliation that cannot read organization-service to the end (an error, a `404` of a release
   that does not serve the routes yet, a `503`) keeps every remaining stop and stays due where it
-  stood: the next run goes on from the stored cursor of the export, or with step 2 once the export
-  ended. It applies the state only and sends nothing.
+  stood: the next run goes on from the stored cursor of the export, or in step 2 after the last
+  organization confirmed once the export ended. A reconciliation completes only when step 2 reaches
+  the last open stop. It applies the state only and sends nothing.
 - `organization.deleted.v1`, or a tombstone of the export, is final whatever the sequence applied:
   it stops the runs for good, records the tombstone, and every later deletion event of the
   organization is dropped.
@@ -130,10 +131,13 @@ one of a newer scan is already due; a newer one restarts from the first page of 
 pending-deletion export. Then, while one is due, the run reads at most 10 pages of that export from
 the stored cursor, each outside any transaction, and applies its schedulings, marks the
 organizations listed (`pending_listed_scan_at`) and stores the next cursor in one system transaction
-per page. Once the export ended, it reads the open stops not listed 100 at a time, looks each batch
-up outside any transaction, and applies each answer in a system transaction of its own, under the
-exclusive lock of the organization and with an update conditional on the applied sequence, the
-fence and the absence of tombstone it read, so an event applied meanwhile wins. Every write of the
+per page. Once the export ended, it reads the open stops not listed 100 at a time, after the last
+organization confirmed, looks each batch up outside any transaction, and applies each answer in a
+system transaction of its own, under the exclusive lock of the organization and with an update
+conditional on the applied sequence, the fence and the absence of tombstone it read, so an event
+applied meanwhile wins; after each batch it stores its last organization, at most 20 lookups per
+run. The reconciliation still due when the read of the tombstones fails goes on all the same, and
+the job then reports that failure. Every write of the
 progress, and the clearing of a complete reconciliation, is an update conditional on the scan that
 identifies it, touching neither the tombstone cursor nor a newer reconciliation an overlapping run
 made due.

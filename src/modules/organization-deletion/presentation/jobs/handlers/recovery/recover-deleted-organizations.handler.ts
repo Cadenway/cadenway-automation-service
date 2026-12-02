@@ -27,10 +27,11 @@ const SCHEDULE_KEY: string = 'every-ten-minutes';
  *
  * Each run first resumes the due erasures (`ResumeOrganizationErasures`), then reads the export: a
  * failure of the one never keeps the other from running, and an export that stays unavailable never
- * holds up the erasures already recorded. Once the tombstones are read, it reconciles the stops
- * when a finished full scan made it due (`ReconcileOrganizationDeletionStops`); an organization
- * the lookup does not know is logged as an anomaly, and a reconciliation organization-service could
- * not serve is logged and tried again at the next run.
+ * holds up the erasures already recorded. Then it goes on with the reconciliation of the stops a
+ * finished full scan made due (`ReconcileOrganizationDeletionStops`), even when the read of the
+ * tombstones failed, whose failure the job reports afterwards; an organization the lookup does not
+ * know is logged as an anomaly, and a reconciliation organization-service could not serve is logged
+ * and goes on at the next run.
  */
 export class RecoverDeletedOrganizationsHandler implements OnApplicationBootstrap {
   // #region Properties
@@ -82,13 +83,29 @@ export class RecoverDeletedOrganizationsHandler implements OnApplicationBootstra
       this.logger.warn({ jobId: job.id, err: error }, 'The resumption of the erasures failed');
     }
     job.signal.throwIfAborted();
-    const output = await this.recover.execute(job.signal);
-    if (output.recorded > 0) {
-      this.logger.log(
-        { jobId: job.id, pages: output.pages, recorded: output.recorded },
-        'Missed organization deletions recorded',
-      );
+    let recoveryFailure: { readonly error: unknown } | null = null;
+    try {
+      const output = await this.recover.execute(job.signal);
+      if (output.recorded > 0) {
+        this.logger.log(
+          { jobId: job.id, pages: output.pages, recorded: output.recorded },
+          'Missed organization deletions recorded',
+        );
+      }
+    } catch (error: unknown) {
+      recoveryFailure = { error };
     }
+    job.signal.throwIfAborted();
+    await this.reconcileDue(job);
+    if (recoveryFailure !== null) throw recoveryFailure.error;
+  }
+
+  /**
+   * Goes on with the reconciliation of the stops already due, if any: only a finished full scan
+   * makes one due, so a failed read of the tombstones this run never starts one, but never holds up
+   * one a previous scan made due.
+   */
+  private async reconcileDue(job: Job): Promise<void> {
     const reconciled = await this.reconcile.execute(job.signal);
     if (reconciled.unknown.length > 0) {
       this.logger.warn(

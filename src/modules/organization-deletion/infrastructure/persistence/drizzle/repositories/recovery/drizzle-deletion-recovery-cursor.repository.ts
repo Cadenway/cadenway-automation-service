@@ -50,6 +50,7 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
         reconciliationScanAt: scanStartedAt,
         reconciliationCursor: null,
         reconciliationExported: false,
+        reconciliationConfirmedAfter: null,
         updatedAt: sql`now()`,
       })
       .where(
@@ -67,10 +68,16 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
         scanStartedAt: organizationDeletionRecovery.reconciliationScanAt,
         cursor: organizationDeletionRecovery.reconciliationCursor,
         exported: organizationDeletionRecovery.reconciliationExported,
+        confirmedAfter: organizationDeletionRecovery.reconciliationConfirmedAfter,
       })
       .from(organizationDeletionRecovery);
     if (row === undefined || row.scanStartedAt === null) return null;
-    return { scanStartedAt: row.scanStartedAt, cursor: row.cursor, exported: row.exported };
+    return {
+      scanStartedAt: row.scanStartedAt,
+      cursor: row.cursor,
+      exported: row.exported,
+      confirmedAfter: row.confirmedAfter,
+    };
   }
 
   /** Stores the progress while the same reconciliation is due. */
@@ -80,6 +87,7 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
       .set({
         reconciliationCursor: position.cursor,
         reconciliationExported: position.exported,
+        reconciliationConfirmedAfter: position.confirmedAfter,
         updatedAt: sql`now()`,
       })
       .where(eq(organizationDeletionRecovery.reconciliationScanAt, position.scanStartedAt))
@@ -95,6 +103,7 @@ export class DrizzleDeletionRecoveryCursor implements DeletionRecoveryCursor {
         reconciliationScanAt: null,
         reconciliationCursor: null,
         reconciliationExported: false,
+        reconciliationConfirmedAfter: null,
         updatedAt: sql`now()`,
       })
       .where(eq(organizationDeletionRecovery.reconciliationScanAt, scanStartedAt))

@@ -1,5 +1,5 @@
 {
-  "id": "acb8cc3e-7e52-4e16-bd1d-5012545b802d",
+  "id": "ebcc281b-7c66-4966-9283-2a65ee1bfeb3",
   "prevId": "5df0eb9e-87cd-47b3-adcf-8c1792c4e80c",
   "version": "7",
   "dialect": "postgresql",
@@ -626,6 +626,12 @@
           "notNull": true,
           "default": false
         },
+        "reconciliation_confirmed_after": {
+          "name": "reconciliation_confirmed_after",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp (3) with time zone",
@@ -650,7 +656,7 @@
         },
         "organization_deletion_recovery_reconciliation_check": {
           "name": "organization_deletion_recovery_reconciliation_check",
-          "value": "(\"organization_deletion_recovery\".\"reconciliation_cursor\" is null or char_length(\"organization_deletion_recovery\".\"reconciliation_cursor\") between 1 and 1024) and (\"organization_deletion_recovery\".\"reconciliation_scan_at\" is not null or (\"organization_deletion_recovery\".\"reconciliation_cursor\" is null and not \"organization_deletion_recovery\".\"reconciliation_exported\"))"
+          "value": "(\"organization_deletion_recovery\".\"reconciliation_cursor\" is null or char_length(\"organization_deletion_recovery\".\"reconciliation_cursor\") between 1 and 1024) and (\"organization_deletion_recovery\".\"reconciliation_scan_at\" is not null or (\"organization_deletion_recovery\".\"reconciliation_cursor\" is null and not \"organization_deletion_recovery\".\"reconciliation_exported\")) and (\"organization_deletion_recovery\".\"reconciliation_confirmed_after\" is null or \"organization_deletion_recovery\".\"reconciliation_exported\")"
         }
       },
       "isRLSEnabled": false

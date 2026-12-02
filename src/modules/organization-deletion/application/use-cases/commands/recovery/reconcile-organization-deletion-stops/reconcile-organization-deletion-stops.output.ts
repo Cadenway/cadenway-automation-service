@@ -2,8 +2,8 @@
  * What a run of the reconciliation of the stops did. `outcome` is:
  *
  * - `not-due` when no full scan of the tombstones finished since the last complete reconciliation;
- * - `in-progress` when the run read its bound of pending-deletion pages, the next run going on from
- *   the stored cursor;
+ * - `in-progress` when the run read its bound of pending-deletion pages or sent its bound of lookups,
+ *   the next run going on from where it stopped;
  * - `unavailable` when a read of organization-service failed, which keeps every remaining stop and
  *   leaves the reconciliation due where it stood;
  * - `superseded` when a newer finished full scan made another reconciliation due meanwhile, which

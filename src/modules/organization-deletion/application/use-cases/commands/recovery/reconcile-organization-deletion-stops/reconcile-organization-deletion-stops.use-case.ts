@@ -30,6 +30,17 @@ const LOOKUP_BATCH: number = 100;
  */
 const MAX_PENDING_PAGES: number = 10;
 
+/**
+ * Constant MAX_LOOKUPS
+ *
+ * @description
+ * Lookups one run sends at most (100 stops each), so a run stays well within the expiry of its job
+ * whatever the number of stops; the next run goes on after the last organization confirmed.
+ *
+ * @type {number}
+ */
+const MAX_LOOKUPS: number = 20;
+
 /** The counts of a run, filled as each transaction commits. */
 interface Tally {
   // #region Properties
@@ -68,7 +79,9 @@ type Progress = 'done' | 'in-progress' | 'superseded' | 'unavailable';
  *    no tombstone nor terminal fence) with `POST /internal/v1/organization-deletion-states/lookup`,
  *    100 per call, and applies each answer in a system transaction of its own
  *    (`OrganizationDeletion.reconcile`), against the state locked then and with a conditional update
- *    on its sequence, so an event applied meanwhile wins.
+ *    on its sequence, so an event applied meanwhile wins; after each batch it stores the last
+ *    organization confirmed, at most 20 lookups per run: the next run goes on after it. The
+ *    reconciliation completes only when step 2 reaches the last stop.
  *
  * Each read runs outside any transaction. A failed read, a `404` or a `503` included, ends the run
  * with `unavailable`: the remaining stops stay as they are and the reconciliation stays due where it
@@ -99,7 +112,11 @@ export class ReconcileOrganizationDeletionStops {
       ? 'done'
       : await this.applyPendingDeletions(due, tally, signal);
     if (exported !== 'done') return { outcome: exported, ...tally };
-    const confirmed: Progress = await this.confirmStops(due.scanStartedAt, tally, signal);
+    const confirmed: Progress = await this.confirmStops(
+      due.exported ? due : { ...due, cursor: null, exported: true, confirmedAfter: null },
+      tally,
+      signal,
+    );
     if (confirmed !== 'done') return { outcome: confirmed, ...tally };
     const finished: boolean = await this.work.inSystem(
       (store: OrganizationDeletionStore) => store.recovery.finishReconciliation(due.scanStartedAt),
@@ -127,6 +144,7 @@ export class ReconcileOrganizationDeletionStops {
         scanStartedAt: due.scanStartedAt,
         cursor: page.nextCursor,
         exported: page.nextCursor === null,
+        confirmedAfter: null,
       };
       const current: boolean = await this.work.inSystem(
         async (store: OrganizationDeletionStore) => {
@@ -157,29 +175,37 @@ export class ReconcileOrganizationDeletionStops {
   }
 
   /**
-   * Step 2: confirms each open stop the export did not list, batch by batch in organization order.
-   * Ends `unavailable` at the first lookup that fails.
+   * Step 2: confirms each open stop the export did not list, batch by batch in organization order,
+   * from the last organization confirmed, storing it after each batch, at most `MAX_LOOKUPS` batches
+   * per run. Ends `unavailable` at the first lookup that fails, which the next run sends again.
    */
   private async confirmStops(
-    scanStartedAt: Date,
+    due: StopReconciliationPosition,
     tally: Tally,
     signal: AbortSignal | undefined,
   ): Promise<Progress> {
-    let after: string | null = null;
-    for (;;) {
+    let after: string | null = due.confirmedAfter;
+    for (let lookups: number = 0; lookups < MAX_LOOKUPS; lookups += 1) {
       signal?.throwIfAborted();
       const from: string | null = after;
       const stops: readonly string[] = await this.work.inSystem(
         (store: OrganizationDeletionStore) =>
-          store.deletions.listOpenStops(scanStartedAt, from, LOOKUP_BATCH),
+          store.deletions.listOpenStops(due.scanStartedAt, from, LOOKUP_BATCH),
         true,
       );
       const last: string | undefined = stops.at(-1);
       if (last === undefined) return 'done';
-      after = last;
       if (!(await this.confirmBatch(stops, tally))) return 'unavailable';
+      const current: boolean = await this.work.inSystem(
+        (store: OrganizationDeletionStore) =>
+          store.recovery.advanceReconciliation({ ...due, confirmedAfter: last }),
+        false,
+      );
+      if (!current) return 'superseded';
       if (stops.length < LOOKUP_BATCH) return 'done';
+      after = last;
     }
+    return 'in-progress';
   }
 
   /** Looks up one batch of stops and applies each answer in its own transaction. */
