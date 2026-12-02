@@ -19,6 +19,7 @@ import { AUTOMATION_TASK_TRIGGER_QUEUE } from '../src/config/job-queues.js';
 import { ResumeOrganizationErasures } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
 import { AreOrganizationRunsStopped } from '../src/modules/organization-deletion/public/deletion/are-organization-runs-stopped.js';
 import { EraseOrganization } from '../src/modules/organization-deletion/application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
+import { ReconcileOrganizationDeletionStops } from '../src/modules/organization-deletion/application/use-cases/commands/recovery/reconcile-organization-deletion-stops/reconcile-organization-deletion-stops.use-case.js';
 import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { SqlOrganizationDataEraser } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/erasure/sql-organization-data-eraser.repository.js';
 
@@ -26,7 +27,7 @@ import { SqlOrganizationDataEraser } from '../src/modules/organization-deletion/
 // started from compose.dev.yaml, with `AUTOMATION_ORGANIZATION_DELETION_ENABLED` and the Task
 // triggers on. The deletion and Task events are published to `EVENTS` with the `admin` user of the
 // `nats-streams` container; local HTTP servers play the Task action endpoint and the tombstone
-// export of organization-service.
+// export, the pending-deletion export and the deletion-state lookup of organization-service.
 
 const composeFile = fileURLToPath(new URL('../compose.dev.yaml', import.meta.url));
 const project = `cadenway-automation-orgdel-${String(process.pid)}`;
@@ -42,8 +43,24 @@ const resumedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e30';
 const recoveredOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e40';
 /** An organization whose erasure waits for a running trigger job. */
 const busyOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e50';
+/** An organization whose scheduling only the pending-deletion export reports. */
+const missedScheduling = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e70';
 /** An organization whose cancellation of deletion was missed. */
-const missedCancellation = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e70';
+const missedCancellation = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e80';
+/** An organization whose newer scheduling was missed. */
+const missedRescheduling = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e90';
+/** An organization whose final deletion only the lookup reports, stopped before any deleteAt. */
+const fencedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ea0';
+/** A stop of an organization the lookup does not know. */
+const unknownOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7eb0';
+/** A stop newer than the cancellation the lookup answers. */
+const newerStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ec0';
+/** A stop the lookup cannot confirm while organization-service fails. */
+const unconfirmedStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ed0';
+/** A stop confirmed while an overlapping run finishes a newer full scan. */
+const overlappedStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ee0';
+/** A stop that sorts after two thousand others, confirmed by a later run. */
+const lateStop = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7ef0';
 /** An organization whose erasure job was given up, then resumed. */
 const abandonedOrganization = '01938f6e-6d1a-7c3e-9a51-2f0c4b8d7e60';
 /** Camille Martin (CM), author of every rule of the spec. */
@@ -203,6 +220,16 @@ describe('organization deletion with PostgreSQL and NATS', () => {
   const exportPages = new Map<string, object>();
   /** The cursors and tokens the export was read with. */
   const exportCalls: { cursor: string | null; authorization: string | undefined }[] = [];
+  /** Pages of the pending-deletion export, by cursor (`''` for the first). */
+  const pendingPages = new Map<string, object>();
+  /** The answer of the lookup by organization; an organization without one is unknown. */
+  const lookupStates = new Map<string, object>();
+  /** The ids each lookup asked, and the token it carried. */
+  const lookupCalls: { ids: string[]; authorization: string | undefined }[] = [];
+  /** The status the lookup answers with: `200`, or a failure. */
+  let lookupStatus = 200;
+  /** Work done while a lookup is in flight, before its answer: an overlapping run. */
+  let duringLookup: (() => Promise<void>) | undefined;
   /** The paths of the Task actions called. */
   const taskCalls: string[] = [];
   /** The rule of Atelier Nord: on creation, set the priority. */
@@ -374,6 +401,43 @@ describe('organization deletion with PostgreSQL and NATS', () => {
 
     exportServer = createServer((incoming: IncomingMessage, response: ServerResponse) => {
       const url = new URL(incoming.url ?? '/', 'http://localhost');
+      if (url.pathname === '/internal/v1/pending-organization-deletions') {
+        const page = pendingPages.get(url.searchParams.get('cursor') ?? '') ?? {
+          items: [],
+          nextCursor: null,
+        };
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(page));
+        return;
+      }
+      if (url.pathname === '/internal/v1/organization-deletion-states/lookup') {
+        const chunks: Buffer[] = [];
+        incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
+        const answer = async (): Promise<void> => {
+          const { organizationIds } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            organizationIds: string[];
+          };
+          lookupCalls.push({ ids: organizationIds, authorization: incoming.headers.authorization });
+          const overlap = duringLookup;
+          duringLookup = undefined;
+          await overlap?.();
+          if (lookupStatus !== 200) {
+            response.writeHead(lookupStatus).end();
+            return;
+          }
+          const body = {
+            items: organizationIds.flatMap((id) => {
+              const state = lookupStates.get(id);
+              return state === undefined ? [] : [{ organizationId: id, ...state }];
+            }),
+            unknown: organizationIds.filter((id) => !lookupStates.has(id)),
+          };
+          response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+        };
+        incoming.on('end', () => {
+          answer().catch(() => response.writeHead(500).end());
+        });
+        return;
+      }
       if (url.pathname !== '/internal/v1/deleted-organizations') {
         response.writeHead(404).end();
         return;
@@ -734,7 +798,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       exportCalls.length = 0;
       const recover = service().get(RecoverDeletedOrganizations);
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 1 });
       await erased(recoveredOrganization);
       expect(await query('select cursor from organization_deletion_recovery')).toEqual([
         { cursor: 'after-first' },
@@ -742,7 +806,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await expectErased(recoveredOrganization);
 
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 1, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['after-first']);
       const token = exportCalls[0]?.authorization?.replace(/^Bearer /u, '') ?? '';
       const claims = JSON.parse(
@@ -756,7 +820,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
       await query("update organization_deletion_recovery set cursor = 'stale'");
       exportCalls.length = 0;
 
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual(['stale', null, 'after-first']);
 
       await query(
@@ -764,7 +828,7 @@ describe('organization deletion with PostgreSQL and NATS', () => {
             set cursor = 'after-first', last_full_scan_at = now() - interval '25 hours'`,
       );
       exportCalls.length = 0;
-      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0, released: 0 });
+      await expect(recover.execute()).resolves.toEqual({ pages: 2, recorded: 0 });
       expect(exportCalls.map((call) => call.cursor)).toEqual([null, 'after-first']);
       expect(
         await query(
@@ -773,31 +837,320 @@ describe('organization deletion with PostgreSQL and NATS', () => {
         ),
       ).toEqual([{ cursor: 'after-first', full_scan_started_at: null, recent: true }]);
     });
+  });
 
-    it('starts the runs again when a full scan a day after deleteAt finds no tombstone', async () => {
+  describe('the reconciliation of the stops', () => {
+    const deleteAt = '2027-01-04T09:00:00.000Z';
+
+    /** Stores a stop of the organization at `sequence`, with its `deleteAt`. */
+    async function stopRuns(organizationId: string, sequence: number): Promise<void> {
       await query(
         `insert into organization_deletions (organization_id, applied_sequence, runs_stopped, stop_delete_at)
-         values ($1, 1, true, now() - interval '2 days')`,
-        [missedCancellation],
+         values ($1, $2, true, now() + interval '20 days')`,
+        [organizationId, sequence],
       );
+    }
+
+    async function stopOf(organizationId: string): Promise<unknown[]> {
+      return query(
+        `select applied_sequence, runs_stopped, stop_delete_at is not null as has_delete_at,
+                final_deletion_observed, final_deletion_sequence, deleted_at is not null as deleted
+           from organization_deletions where organization_id = $1`,
+        [organizationId],
+      );
+    }
+
+    async function runsStopped(organizationId: string): Promise<boolean> {
+      return runWithOrganizationContext(systemContext(organizationId), () =>
+        service().get(AreOrganizationRunsStopped).execute({ organizationId }),
+      );
+    }
+
+    /** Runs the recovery from a new full scan, which makes a new reconciliation due. */
+    async function fullScan(): Promise<void> {
       await query(
         `update organization_deletion_recovery
             set full_scan_started_at = null, last_full_scan_at = now() - interval '25 hours'`,
       );
+      await service().get(RecoverDeletedOrganizations).execute();
+    }
 
-      await expect(service().get(RecoverDeletedOrganizations).execute()).resolves.toEqual({
-        pages: 2,
-        recorded: 0,
+    /** Runs a full scan, then the reconciliation it makes due. */
+    async function fullRecovery(): Promise<unknown> {
+      await fullScan();
+      return service().get(ReconcileOrganizationDeletionStops).execute();
+    }
+
+    async function due(): Promise<unknown[]> {
+      return query(
+        `select reconciliation_scan_at is not null as due, reconciliation_cursor as cursor,
+                reconciliation_exported as exported
+           from organization_deletion_recovery`,
+      );
+    }
+
+    const notDue = [{ due: false, cursor: null, exported: false }];
+
+    it('applies a missed scheduling, then applies each lookup answer to the stops the export did not list', async () => {
+      await stopRuns(missedCancellation, 1);
+      await stopRuns(missedRescheduling, 1);
+      await stopRuns(fencedOrganization, 2);
+      await stopRuns(unknownOrganization, 1);
+      await stopRuns(newerStop, 4);
+      pendingPages.set('', {
+        items: [
+          {
+            organizationId: missedScheduling.toUpperCase(),
+            deletionSequence: 3,
+            deletionId,
+            deleteAt,
+          },
+        ],
+        nextCursor: 'pending-2',
+      });
+      pendingPages.set('pending-2', { items: [], nextCursor: null });
+      lookupStates.set(missedCancellation, {
+        status: 'active',
+        deletionSequence: 2,
+        pendingDeletion: null,
+      });
+      lookupStates.set(missedRescheduling, {
+        status: 'pending-deletion',
+        deletionSequence: 3,
+        pendingDeletion: { deletionId, deleteAt },
+      });
+      lookupStates.set(fencedOrganization, {
+        status: 'deleted',
+        deletionSequence: null,
+        pendingDeletion: null,
+      });
+      lookupStates.set(newerStop, { status: 'active', deletionSequence: 3, pendingDeletion: null });
+      lookupCalls.length = 0;
+
+      await expect(fullRecovery()).resolves.toEqual({
+        outcome: 'complete',
+        scheduled: 2,
+        released: 1,
+        fenced: 1,
+        unknown: [unknownOrganization],
+      });
+
+      expect(lookupCalls.map((call) => call.ids)).toEqual([
+        [
+          missedCancellation,
+          missedRescheduling,
+          fencedOrganization,
+          unknownOrganization,
+          newerStop,
+        ],
+      ]);
+      expect(await due()).toEqual(notDue);
+      expect(await stopOf(missedScheduling)).toEqual([
+        {
+          applied_sequence: 3,
+          runs_stopped: true,
+          has_delete_at: true,
+          final_deletion_observed: false,
+          final_deletion_sequence: null,
+          deleted: false,
+        },
+      ]);
+      expect(await stopOf(missedCancellation)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: false, has_delete_at: false },
+      ]);
+      expect(await runsStopped(missedCancellation)).toBe(false);
+      expect(await stopOf(missedRescheduling)).toMatchObject([
+        { applied_sequence: 3, runs_stopped: true, has_delete_at: true },
+      ]);
+      expect(await stopOf(fencedOrganization)).toEqual([
+        {
+          applied_sequence: 2,
+          runs_stopped: true,
+          has_delete_at: true,
+          final_deletion_observed: true,
+          final_deletion_sequence: null,
+          deleted: false,
+        },
+      ]);
+      expect(await stopOf(unknownOrganization)).toMatchObject([
+        { applied_sequence: 1, runs_stopped: true, final_deletion_observed: false },
+      ]);
+      expect(await stopOf(newerStop)).toMatchObject([{ applied_sequence: 4, runs_stopped: true }]);
+      const token = lookupCalls[0]?.authorization?.replace(/^Bearer /u, '') ?? '';
+      const claims = JSON.parse(
+        Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+      ) as Record<string, unknown>;
+      expect(claims).toMatchObject({ iss: 'automation-service', aud: 'organization-service' });
+    });
+
+    it('ignores a late cancellation older than the reconciled scheduling', async () => {
+      await deliver(...deletionEvent('cancelled', missedScheduling, 2));
+
+      expect(await state(missedScheduling)).toEqual([
+        { applied_sequence: 3, runs_stopped: true, deleted: false },
+      ]);
+      expect(await runsStopped(missedScheduling)).toBe(true);
+    });
+
+    it('drops a late scheduling or cancellation after the terminal fence, whatever its sequence', async () => {
+      await deliver(...deletionEvent('cancelled', fencedOrganization, 9));
+      await deliver(...deletionEvent('scheduled', fencedOrganization, 10));
+
+      expect(await stopOf(fencedOrganization)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: true, final_deletion_observed: true, deleted: false },
+      ]);
+      expect(await runsStopped(fencedOrganization)).toBe(true);
+    });
+
+    it('still applies a late organization.deleted.v1 after the fence and erases the organization', async () => {
+      await seed(fencedOrganization, 1);
+
+      await deliver(...deletionEvent('deleted', fencedOrganization, 4));
+      await erased(fencedOrganization);
+
+      expect(await stopOf(fencedOrganization)).toEqual([
+        {
+          applied_sequence: 4,
+          runs_stopped: true,
+          has_delete_at: false,
+          final_deletion_observed: true,
+          final_deletion_sequence: null,
+          deleted: true,
+        },
+      ]);
+      await expectErased(fencedOrganization);
+    });
+
+    it('keeps the stop and stays due while the lookup answers 404 or 503, then completes', async () => {
+      await stopRuns(unconfirmedStop, 1);
+      lookupStates.set(unconfirmedStop, {
+        status: 'active',
+        deletionSequence: 2,
+        pendingDeletion: null,
+      });
+      const reconcile = service().get(ReconcileOrganizationDeletionStops);
+
+      for (const status of [404, 503]) {
+        lookupStatus = status;
+        await expect(fullRecovery()).resolves.toMatchObject({
+          outcome: 'unavailable',
+          released: 0,
+        });
+        expect(await stopOf(unconfirmedStop)).toMatchObject([
+          { applied_sequence: 1, runs_stopped: true },
+        ]);
+        expect(await due()).toEqual([{ due: true, cursor: null, exported: true }]);
+      }
+
+      lookupStatus = 200;
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'complete',
         released: 1,
       });
-      expect(await state(missedCancellation)).toEqual([
-        { applied_sequence: 1, runs_stopped: false, deleted: false },
+      expect(await stopOf(unconfirmedStop)).toMatchObject([
+        { applied_sequence: 2, runs_stopped: false },
       ]);
+      expect(await due()).toEqual(notDue);
+      await expect(reconcile.execute()).resolves.toMatchObject({ outcome: 'not-due' });
+    });
+
+    it('never clears the newer reconciliation of a scan that finishes while it completes', async () => {
+      await stopRuns(overlappedStop, 1);
+      lookupStates.set(overlappedStop, {
+        status: 'active',
+        deletionSequence: 2,
+        pendingDeletion: null,
+      });
+      await fullScan();
+      const [reconciled] = await query<{ at: Date }>(
+        'select reconciliation_scan_at as at from organization_deletion_recovery',
+      );
+      // An overlapping run finishes a newer full scan while this reconciliation confirms its stops.
+      duringLookup = fullScan;
+      const reconcile = service().get(ReconcileOrganizationDeletionStops);
+
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'superseded',
+        released: 1,
+      });
+
+      const [newer] = await query<{ at: Date; cursor: string | null; exported: boolean }>(
+        `select reconciliation_scan_at as at, reconciliation_cursor as cursor,
+                reconciliation_exported as exported
+           from organization_deletion_recovery`,
+      );
+      expect(newer?.at.getTime()).toBeGreaterThan(reconciled?.at.getTime() ?? Infinity);
+      expect(newer).toMatchObject({ cursor: null, exported: false });
       expect(
-        await runWithOrganizationContext(systemContext(missedCancellation), () =>
-          service().get(AreOrganizationRunsStopped).execute({ organizationId: missedCancellation }),
+        await query('select cursor from organization_deletion_recovery where cursor is not null'),
+      ).toEqual([{ cursor: 'after-first' }]);
+      await expect(reconcile.execute()).resolves.toMatchObject({ outcome: 'complete' });
+      expect(await due()).toEqual(notDue);
+    });
+
+    it('goes on with the pending-deletion export from the stored cursor at the next run', async () => {
+      const saved = new Map(pendingPages);
+      pendingPages.clear();
+      for (let page = 0; page < 12; page += 1) {
+        pendingPages.set(page === 0 ? '' : `walk-${String(page)}`, {
+          items: [],
+          nextCursor: page === 11 ? null : `walk-${String(page + 1)}`,
+        });
+      }
+      try {
+        await expect(fullRecovery()).resolves.toMatchObject({ outcome: 'in-progress' });
+        expect(await due()).toEqual([{ due: true, cursor: 'walk-10', exported: false }]);
+
+        await expect(
+          service().get(ReconcileOrganizationDeletionStops).execute(),
+        ).resolves.toMatchObject({ outcome: 'complete' });
+        expect(await due()).toEqual(notDue);
+      } finally {
+        pendingPages.clear();
+        for (const [cursor, page] of saved) pendingPages.set(cursor, page);
+      }
+    });
+
+    it('confirms the stops twenty lookups per run, going on after the last organization confirmed', async () => {
+      // Two thousand stops the lookup does not know or leaves unchanged sort before the late one.
+      await query(
+        `insert into organization_deletions (organization_id, applied_sequence, runs_stopped, stop_delete_at)
+         select ('01938f6e-6d1a-7c3e-9a51-' || lpad(to_hex(n), 12, '0'))::uuid, 3, true,
+                now() + interval '20 days'
+           from generate_series(1, 2000) as n`,
+      );
+      const unchanged = '01938f6e-6d1a-7c3e-9a51-000000000001';
+      lookupStates.set(unchanged, { status: 'active', deletionSequence: 2, pendingDeletion: null });
+      await stopRuns(lateStop, 1);
+      lookupStates.set(lateStop, { status: 'active', deletionSequence: 2, pendingDeletion: null });
+      await fullScan();
+      lookupCalls.length = 0;
+      const reconcile = service().get(ReconcileOrganizationDeletionStops);
+
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'in-progress',
+        released: 0,
+      });
+      expect(lookupCalls).toHaveLength(20);
+      expect(
+        await query(
+          `select reconciliation_confirmed_after as confirmed, reconciliation_exported as exported
+             from organization_deletion_recovery`,
         ),
-      ).toBe(false);
+      ).toEqual([{ confirmed: '01938f6e-6d1a-7c3e-9a51-0000000007d0', exported: true }]);
+      expect(await stopOf(lateStop)).toMatchObject([{ applied_sequence: 1, runs_stopped: true }]);
+      expect(await stopOf(unchanged)).toMatchObject([{ applied_sequence: 3, runs_stopped: true }]);
+
+      lookupCalls.length = 0;
+      await expect(reconcile.execute()).resolves.toMatchObject({
+        outcome: 'complete',
+        released: 1,
+      });
+      expect(lookupCalls).toHaveLength(1);
+      expect(lookupCalls[0]?.ids).toContain(lateStop);
+      expect(lookupCalls[0]?.ids).not.toContain(unchanged);
+      expect(await stopOf(lateStop)).toMatchObject([{ applied_sequence: 2, runs_stopped: false }]);
+      expect(await due()).toEqual(notDue);
     });
   });
 });

@@ -22,6 +22,16 @@ export interface OrganizationDeletionSnapshot {
    */
   readonly stopDeleteAt: Date | null;
 
+  /**
+   * The durable terminal fence: the deletion-state lookup answered `deleted` before any tombstone
+   * reached the service. It keeps the runs stopped and drops every later scheduling or cancellation;
+   * the tombstone still applies.
+   */
+  readonly finalDeletionObserved: boolean;
+
+  /** The `deletionSequence` of the final deletion the fence observed, `null` when unknown. */
+  readonly finalDeletionSequence: number | null;
+
   /** The tombstone: when the organization was deleted for good, `null` while it lives. */
   readonly deletedAt: Date | null;
 

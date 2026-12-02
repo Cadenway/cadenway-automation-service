@@ -1,7 +1,6 @@
 /**
- * What a run of the recovery did: it read `pages` pages, recorded `recorded` new tombstones and, at
- * the end of a full scan, started again the runs of `released` organizations whose stop outlived its
- * deletion (`OrganizationDeletion.releaseExpiredStop`).
+ * What a run of the recovery did: it read `pages` pages of the tombstone export and recorded
+ * `recorded` new tombstones.
  */
 export interface RecoverDeletedOrganizationsOutput {
   // #region Properties
@@ -10,8 +9,5 @@ export interface RecoverDeletedOrganizationsOutput {
 
   /** Tombstones recorded that no event had recorded before. */
   readonly recorded: number;
-
-  /** Organizations whose runs started again. */
-  readonly released: number;
   // #endregion
 }

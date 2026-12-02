@@ -1,5 +1,5 @@
 import type { TransactionDatabase } from '@cadenway/nest-common/database';
-import { and, asc, eq, isNotNull, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 
 import type { OrganizationDeletionRepository } from '../../../../../application/ports/outbound/persistence/deletion/organization-deletion-repository.port.js';
@@ -16,6 +16,8 @@ function toState(row: OrganizationDeletionRow): OrganizationDeletion {
     appliedSequence: row.appliedSequence,
     runsStopped: row.runsStopped,
     stopDeleteAt: row.stopDeleteAt,
+    finalDeletionObserved: row.finalDeletionObserved,
+    finalDeletionSequence: row.finalDeletionSequence,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
     erasureAttempts: row.erasureAttempts,
@@ -84,6 +86,8 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
       appliedSequence,
       runsStopped,
       stopDeleteAt,
+      finalDeletionObserved,
+      finalDeletionSequence,
       deletedAt,
       erasedAt,
       erasureAttempts,
@@ -95,6 +99,8 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
         appliedSequence,
         runsStopped,
         stopDeleteAt,
+        finalDeletionObserved,
+        finalDeletionSequence,
         deletedAt,
         erasedAt,
         erasureAttempts,
@@ -121,18 +127,75 @@ export class DrizzleOrganizationDeletionRepository implements OrganizationDeleti
     return rows.map((row) => row.organizationId);
   }
 
-  /** Reads the stops to release through `organization_deletions_stop_delete_at_idx`. */
-  public async listReleasableStops(before: Date, limit: number): Promise<readonly string[]> {
+  /**
+   * Writes `next` with a conditional update on the applied sequence, the fence and the absence of
+   * tombstone of `held`.
+   */
+  public async replace(held: OrganizationDeletion, next: OrganizationDeletion): Promise<boolean> {
+    const { organizationId, appliedSequence, finalDeletionObserved } = held.snapshot;
+    if (next.snapshot.organizationId !== organizationId) {
+      throw new Error('A replacement keeps its organization.');
+    }
+    const {
+      appliedSequence: nextSequence,
+      runsStopped,
+      stopDeleteAt,
+      finalDeletionObserved: nextFence,
+      finalDeletionSequence,
+    } = next.snapshot;
+    const written = await this.db
+      .update(organizationDeletions)
+      .set({
+        appliedSequence: nextSequence,
+        runsStopped,
+        stopDeleteAt,
+        finalDeletionObserved: nextFence,
+        finalDeletionSequence,
+        updatedAt: sql`now()`,
+      })
+      .where(
+        and(
+          eq(organizationDeletions.organizationId, organizationId),
+          eq(organizationDeletions.appliedSequence, appliedSequence),
+          eq(organizationDeletions.finalDeletionObserved, finalDeletionObserved),
+          isNull(organizationDeletions.deletedAt),
+        ),
+      )
+      .returning({ organizationId: organizationDeletions.organizationId });
+    return written.length === 1;
+  }
+
+  /** Marks the organizations listed by the export of the reconciliation. */
+  public async markListed(organizationIds: readonly string[], scanStartedAt: Date): Promise<void> {
+    if (organizationIds.length === 0) return;
+    await this.db
+      .update(organizationDeletions)
+      .set({ pendingListedScanAt: scanStartedAt })
+      .where(inArray(organizationDeletions.organizationId, [...organizationIds]));
+  }
+
+  /** Reads the open stops through `organization_deletions_open_stop_idx`. */
+  public async listOpenStops(
+    scanStartedAt: Date,
+    after: string | null,
+    limit: number,
+  ): Promise<readonly string[]> {
     const rows = await this.db
       .select({ organizationId: organizationDeletions.organizationId })
       .from(organizationDeletions)
       .where(
         and(
-          isNotNull(organizationDeletions.stopDeleteAt),
-          lte(organizationDeletions.stopDeleteAt, before),
+          eq(organizationDeletions.runsStopped, true),
+          isNull(organizationDeletions.deletedAt),
+          eq(organizationDeletions.finalDeletionObserved, false),
+          or(
+            isNull(organizationDeletions.pendingListedScanAt),
+            ne(organizationDeletions.pendingListedScanAt, scanStartedAt),
+          ),
+          after === null ? undefined : gt(organizationDeletions.organizationId, after),
         ),
       )
-      .orderBy(asc(organizationDeletions.stopDeleteAt), asc(organizationDeletions.organizationId))
+      .orderBy(asc(organizationDeletions.organizationId))
       .limit(limit);
     return rows.map((row) => row.organizationId);
   }

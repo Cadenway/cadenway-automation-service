@@ -12,6 +12,7 @@ import {
 import { ApplyOrganizationDeletionEvent } from '../../../../application/use-cases/commands/deletion/apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
 import { ResumeOrganizationErasures } from '../../../../application/use-cases/commands/erasure/resume-organization-erasures/resume-organization-erasures.use-case.js';
 import { EraseOrganization } from '../../../../application/use-cases/commands/erasure/erase-organization/erase-organization.use-case.js';
+import { ReconcileOrganizationDeletionStops } from '../../../../application/use-cases/commands/recovery/reconcile-organization-deletion-stops/reconcile-organization-deletion-stops.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/recovery/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { EraseOrganizationHandler } from '../../../../presentation/jobs/handlers/erasure/erase-organization.handler.js';
 import { RecoverDeletedOrganizationsHandler } from '../../../../presentation/jobs/handlers/recovery/recover-deleted-organizations.handler.js';
@@ -57,6 +58,7 @@ export const organizationDeletionHandlers: readonly FactoryProvider[] = [
       JobScheduler,
       ResumeOrganizationErasures,
       RecoverDeletedOrganizations,
+      ReconcileOrganizationDeletionStops,
       CONFIG,
     ],
     useFactory: (
@@ -64,6 +66,7 @@ export const organizationDeletionHandlers: readonly FactoryProvider[] = [
       scheduler: JobScheduler,
       resume: ResumeOrganizationErasures,
       recover: RecoverDeletedOrganizations,
+      reconcile: ReconcileOrganizationDeletionStops,
       config: AppConfig,
     ): RecoverDeletedOrganizationsHandler =>
       new RecoverDeletedOrganizationsHandler(
@@ -71,6 +74,7 @@ export const organizationDeletionHandlers: readonly FactoryProvider[] = [
         scheduler,
         resume,
         recover,
+        reconcile,
         AUTOMATION_RECOVER_DELETED_ORGANIZATIONS_QUEUE.name,
         config.AUTOMATION_ORGANIZATION_DELETION_ENABLED,
       ),
