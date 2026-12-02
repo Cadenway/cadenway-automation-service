@@ -36,6 +36,7 @@ describe('appConfigSchema', () => {
       AUTOMATION_TASK_TRIGGERS_ENABLED: false,
       AUTOMATION_COMMENT_AND_NOTIFICATION_ACTIONS_ENABLED: false,
       AUTOMATION_RUNS_QUOTA_ENFORCED: false,
+      AUTOMATION_ORGANIZATION_DELETION_ENABLED: false,
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
           {
@@ -85,6 +86,28 @@ describe('appConfigSchema', () => {
     const disabled = loadConfig(appConfigSchema, { ...complete, BILLING_SERVICE_URL: '' });
     expect(disabled.AUTOMATION_RUNS_QUOTA_ENFORCED).toBe(false);
     expect(disabled.BILLING_SERVICE_URL).toBeUndefined();
+  });
+
+  it('requires the signing key and the Organization URL only when the organization deletion is enabled', () => {
+    const config = appConfigSchema.safeParse({
+      ...complete,
+      AUTOMATION_ORGANIZATION_DELETION_ENABLED: 'true',
+      ORGANIZATION_SERVICE_URL: '',
+    });
+    if (config.success) throw new Error('Expected config validation to fail.');
+    expect(config.error.issues.map((issue) => issue.path[0])).toEqual([
+      'INTERNAL_TOKEN_PRIVATE_JWK',
+      'ORGANIZATION_SERVICE_URL',
+    ]);
+    const privateJwk = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+    const enabled = loadConfig(appConfigSchema, {
+      ...complete,
+      AUTOMATION_ORGANIZATION_DELETION_ENABLED: 'true',
+      INTERNAL_TOKEN_PRIVATE_JWK: JSON.stringify({ ...privateJwk, kid: 'test-automation' }),
+      ORGANIZATION_SERVICE_URL: 'http://localhost:3011',
+    });
+    expect(enabled.AUTOMATION_ORGANIZATION_DELETION_ENABLED).toBe(true);
+    expect(enabled.ORGANIZATION_SERVICE_URL).toBe('http://localhost:3011');
   });
 
   it('enforces the automation run quota with the signing key and the Billing URL', () => {

@@ -5,6 +5,7 @@ import { eq, sql } from 'drizzle-orm';
 
 import { AUTOMATION_TASK_TRIGGER_QUEUE } from '../../../../../../config/job-queues.js';
 import type { AutomationTaskTriggerJob } from '../../../../application/models/runs/automation-task-trigger-job.model.js';
+import type { AutomationOrganizationActivity } from '../../../../application/ports/outbound/deletion/runs/automation-organization-activity.port.js';
 import type { AutomationTriggerJobs } from '../../../../application/ports/outbound/jobs/runs/automation-trigger-jobs.port.js';
 import { automationTriggerBudget } from '../../../persistence/drizzle/schemas/runs/automation-trigger-budget.schema.js';
 
@@ -15,13 +16,19 @@ const rejectedJobs = metrics
     description: 'Attempts to enqueue automation jobs outside an organization budget.',
   });
 
-/** Writes trigger work in the caller's tenant-scoped PostgreSQL transaction. */
+/**
+ * Writes trigger work in the caller's tenant-scoped PostgreSQL transaction. It first reads, in that
+ * transaction and under the shared deletion lock of the organization, whether the deletion of the
+ * organization stopped its runs, and then commits nothing: a deletion event applied meanwhile waits
+ * for this transaction, and the work this one commits is checked again by the claim of each action.
+ */
 export class PgBossAutomationTriggerJobs implements AutomationTriggerJobs {
   // #region Constructor
-  /** Binds the kit's transaction runner and queue producer. */
+  /** Binds the kit's transaction runner, queue producer and the runs state of the organizations. */
   public constructor(
     private readonly runner: TenantTransactionRunner<DatabaseSchema>,
     private readonly producer: JobProducer,
+    private readonly activity: AutomationOrganizationActivity,
   ) {}
   // #endregion
 
@@ -40,6 +47,7 @@ export class PgBossAutomationTriggerJobs implements AutomationTriggerJobs {
       if (scope.kind !== 'tenant' || scope.organizationId !== organizationId) {
         throw new Error('Automation trigger organization does not match the tenant transaction.');
       }
+      if (await this.activity.areRunsStopped(organizationId)) return;
       const budget = automationTriggerBudget;
       const windowStart = sql`date_trunc('minute', statement_timestamp())`;
       const admitted = await scope.db

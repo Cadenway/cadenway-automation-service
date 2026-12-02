@@ -47,6 +47,10 @@ import { z } from 'zod';
  * `AUTOMATION_RUNS_QUOTA_ENFORCED` makes the worker skip new executions while Billing reports the
  * monthly automation run allowance as used up. It requires the Automation signing key and
  * `BILLING_SERVICE_URL`; when Billing cannot answer, executions run.
+ * `AUTOMATION_ORGANIZATION_DELETION_ENABLED` subscribes to the deletion events of
+ * organization-service, which stop and start again the runs of an organization and erase it once
+ * deleted, and schedules the recovery of missed deletions from `ORGANIZATION_SERVICE_URL`. It is
+ * off by default and requires the Automation signing key and `ORGANIZATION_SERVICE_URL`.
  *
  * @type {BaseConfig & DatabaseConfig & MessagingConfig & InternalTokenVerifierConfig}
  */
@@ -64,6 +68,8 @@ export type AppConfig = BaseConfig &
     readonly NOTIFICATION_SERVICE_URL?: string | undefined;
     readonly AUTOMATION_RUNS_QUOTA_ENFORCED: boolean;
     readonly BILLING_SERVICE_URL?: string | undefined;
+    readonly AUTOMATION_ORGANIZATION_DELETION_ENABLED: boolean;
+    readonly ORGANIZATION_SERVICE_URL?: string | undefined;
   };
 
 /**
@@ -107,12 +113,31 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       .union([z.url({ protocol: /^https?$/u }), z.literal('')])
       .transform((value) => value || undefined)
       .optional(),
+    AUTOMATION_ORGANIZATION_DELETION_ENABLED: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    ORGANIZATION_SERVICE_URL: z
+      .union([z.url({ protocol: /^https?$/u }), z.literal('')])
+      .transform((value) => value || undefined)
+      .optional(),
     AUTOMATION_CURSOR_SIGNING_KEY: z
       .string()
       .regex(/^[\da-f]{64}$/iu)
       .optional(),
   })
   .superRefine((config, ctx) => {
+    if (config.AUTOMATION_ORGANIZATION_DELETION_ENABLED) {
+      for (const name of ['INTERNAL_TOKEN_PRIVATE_JWK', 'ORGANIZATION_SERVICE_URL'] as const) {
+        if (config[name] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [name],
+            message: 'Required while the organization deletion is enabled.',
+          });
+        }
+      }
+    }
     if (config.AUTOMATION_RUNS_QUOTA_ENFORCED) {
       for (const name of ['INTERNAL_TOKEN_PRIVATE_JWK', 'BILLING_SERVICE_URL'] as const) {
         if (config[name] === undefined) {

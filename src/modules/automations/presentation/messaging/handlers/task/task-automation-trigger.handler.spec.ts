@@ -36,12 +36,15 @@ const event = {
   completedAt: null,
 };
 
-async function setup() {
+async function setup(runsStopped = false) {
   const subscribe = vi.fn<EventConsumers['subscribe']>();
   const enqueue = vi.fn<AutomationTriggerJobs['enqueue']>();
   await new TaskAutomationTriggerHandler(
     { subscribe },
-    new AdmitAutomationTaskTrigger({ enqueue }),
+    new AdmitAutomationTaskTrigger(
+      { enqueue },
+      { areRunsStopped: () => Promise.resolve(runsStopped) },
+    ),
   ).onApplicationBootstrap();
   const created = subscribe.mock.calls[0]?.[0];
   const changed = subscribe.mock.calls[1]?.[0];
@@ -156,6 +159,15 @@ describe('TaskAutomationTriggerHandler', () => {
     await expect(
       inTenant(otherOrganizationId, () => created.handle(event, delivery)),
     ).rejects.toThrow('verified broker context');
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges the trigger of an organization whose runs its deletion stopped without queuing', async () => {
+    const { created, enqueue, delivery } = await setup(true);
+    const data = eventSchemas[TASK_CREATED_V1].parse(event);
+
+    await inTenant(organizationId, () => created.handle(data, delivery));
+
     expect(enqueue).not.toHaveBeenCalled();
   });
 });

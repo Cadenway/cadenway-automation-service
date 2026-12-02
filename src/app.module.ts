@@ -14,6 +14,7 @@ import { appConfigSchema } from './config/app-config.js';
 import type { AppConfig } from './config/app-config.js';
 import { jobQueues } from './config/job-queues.js';
 import { AutomationsModule } from './modules/automations/automations.module.js';
+import { OrganizationDeletionModule } from './modules/organization-deletion/organization-deletion.module.js';
 import { PlatformModule } from './modules/platform/platform.module.js';
 
 /**
@@ -49,6 +50,14 @@ import { PlatformModule } from './modules/platform/platform.module.js';
  *   lengthen every stop, under the 10 second default grace period of Docker, without moving any
  *   request away; set it above the probe interval of a proxy if one ever routes on readiness.
  * - `PlatformModule`: the owner of the kit tables in the migrations of the service.
+ * - `AutomationsModule`: the rules, their triggers and runs, which read the runs state of
+ *   `OrganizationDeletionModule` before admitting, fanning out or claiming an execution.
+ * - `OrganizationDeletionModule`: behind `AUTOMATION_ORGANIZATION_DELETION_ENABLED`, the consumers
+ *   of `organization.deletion-scheduled.v1`, `organization.deletion-cancelled.v1` and
+ *   `organization.deleted.v1`, which keep the deletion state of each organization by
+ *   `deletionSequence` (runs stopped or started again) and its tombstone, whose transaction
+ *   enqueues `automation.erase-organization`; `automation.recover-deleted-organizations` records
+ *   the deletions missed from the tombstone export of organization-service every ten minutes.
  *
  * Business modules under `src/modules/` are registered here as they are created.
  */
@@ -96,6 +105,7 @@ import { PlatformModule } from './modules/platform/platform.module.js';
     }),
     PlatformModule,
     AutomationsModule,
+    OrganizationDeletionModule,
   ],
 })
 export class AppModule {}

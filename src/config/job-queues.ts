@@ -18,4 +18,34 @@ export const AUTOMATION_PURGE_RECEIPTS_QUEUE = {
   expireInSeconds: 30,
 } as const satisfies JobQueueDeclaration;
 
-export const jobQueues = [AUTOMATION_TASK_TRIGGER_QUEUE, AUTOMATION_PURGE_RECEIPTS_QUEUE] as const;
+/**
+ * Erases every tenant table and the waiting trigger jobs of an organization deleted for good
+ * (`EraseOrganization` of the organization-deletion module). It is enqueued with its tombstone, once
+ * per organization (occurrence key `erase`), and each attempt resumes from what is left: a batch
+ * removes at most 500 rows of one table in its own tenant transaction.
+ */
+export const AUTOMATION_ERASE_ORGANIZATION_QUEUE = {
+  name: 'automation.erase-organization',
+  retryLimit: 8,
+  retryDelaySeconds: 30,
+  retryDelayMaxSeconds: 3_600,
+  expireInSeconds: 900,
+} as const satisfies JobQueueDeclaration;
+
+/**
+ * System-only recovery of missed deletions: every ten minutes, while
+ * `AUTOMATION_ORGANIZATION_DELETION_ENABLED` is on, it pages the tombstone export of
+ * organization-service from the stored cursor, at most 20 pages per run.
+ */
+export const AUTOMATION_RECOVER_DELETED_ORGANIZATIONS_QUEUE = {
+  name: 'automation.recover-deleted-organizations',
+  retryLimit: 0,
+  expireInSeconds: 300,
+} as const satisfies JobQueueDeclaration;
+
+export const jobQueues = [
+  AUTOMATION_TASK_TRIGGER_QUEUE,
+  AUTOMATION_PURGE_RECEIPTS_QUEUE,
+  AUTOMATION_ERASE_ORGANIZATION_QUEUE,
+  AUTOMATION_RECOVER_DELETED_ORGANIZATIONS_QUEUE,
+] as const;
