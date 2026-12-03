@@ -4,6 +4,7 @@ description: "Use to publish a new event from cadenway-automation-service or to 
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries

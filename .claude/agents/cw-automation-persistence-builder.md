@@ -4,6 +4,7 @@ description: "Use to implement repositories and queries of cadenway-automation-s
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries
