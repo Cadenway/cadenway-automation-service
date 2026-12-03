@@ -4,6 +4,7 @@ description: "Use to understand an existing automation-service module before cha
 tools: Skill, Read, Grep, Glob, Bash
 model: sonnet
 effort: medium
+color: cyan
 ---
 
 ## Assignment and execution boundaries

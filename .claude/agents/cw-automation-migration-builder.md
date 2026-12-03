@@ -4,6 +4,7 @@ description: "Use to write a database migration for cadenway-automation-service 
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries

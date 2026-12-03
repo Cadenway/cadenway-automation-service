@@ -4,6 +4,7 @@ description: "Use to write a use case (command or query) in a cadenway-automatio
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries
