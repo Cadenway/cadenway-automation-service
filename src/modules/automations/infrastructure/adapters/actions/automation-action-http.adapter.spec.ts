@@ -281,7 +281,7 @@ describe('AutomationActionHttpAdapter', () => {
   });
 
   it('recovers a comment with Task alone using the original key and signed rule', async () => {
-    const body = 'Un passage en revue est nécessaire.';
+    const body = 'A review is required.';
     await withActionServer(
       signer,
       () => applied,

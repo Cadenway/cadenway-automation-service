@@ -1091,7 +1091,7 @@ describe('automation-service wiring', () => {
       spaceId: '01938f6e-0000-7000-8000-000000000076',
       listId: '01938f6e-0000-7000-8000-000000000077',
       parentKey: null,
-      name: 'Refondre l’écran de connexion SSO',
+      name: 'Rework the SSO sign-in screen',
       status: 'progress',
       cancelReason: null,
       priority: 'moyenne',

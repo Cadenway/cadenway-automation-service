@@ -184,7 +184,7 @@ describe('ExecuteAutomationRule', () => {
   });
 
   it.each([
-    { type: 'comment', body: 'Le sprint est prêt pour la revue.' },
+    { type: 'comment', body: 'The sprint is ready for review.' },
     { type: 'notify', userId: authorId },
   ] as const)(
     'retries a reserved $type with the original action and execution identity after a lost response',
