@@ -24,7 +24,7 @@ const event = {
   spaceId: '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e02',
   listId: '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e03',
   parentKey: null,
-  name: 'Refondre l’écran de connexion SSO',
+  name: 'Rework the SSO sign-in screen',
   status: 'progress',
   cancelReason: null,
   priority: 'haute',
