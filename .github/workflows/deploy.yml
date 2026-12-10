@@ -76,7 +76,8 @@ jobs:
           # The release workflow published this image; this workflow never builds one.
           image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
-          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest) || {
+          # The digest of what the version tag names (an index or a manifest).
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }') || {
             echo "::error::$image is not published on GHCR"
             exit 1
           }
@@ -154,13 +155,10 @@ jobs:
     timeout-minutes: 10
     # Required reviewers on `production` are the production approval.
     environment: ${{ inputs.environment }}
-    # Only a request that passed its check enters: a mistyped one cannot drop a queued rollback. One
-    # deploy at a time per environment and none is cancelled, so a write in progress always ends;
-    # GitHub keeps only the newest pending one. A production deploy waiting for its approval holds
-    # the next one until a reviewer approves or rejects it.
-    concurrency:
-      group: deploy-${{ inputs.environment }}
-      cancel-in-progress: false
+    # No GitHub concurrency group: it keeps only the newest pending run, so a slow older request could
+    # evict a queued rollback. Requests of an environment are ordered by run number instead (the
+    # step below), and the write to cadenway-ops starts again from its main until its push is the
+    # only one, so writes of one environment never interleave.
     permissions:
       actions: read
       contents: read
@@ -190,19 +188,39 @@ jobs:
           [[ $commit == "$COMMIT" ]] || { echo "::error::tag v$VERSION moved since the check"; exit 1; }
           image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
-          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }')
           [[ $digest == "$DIGEST" ]] || { echo "::error::$image changed since the check"; exit 1; }
-          # A later request for this environment wins, even one still checking: an earlier request
-          # never deploys after it (a rollback included). One whose check failed does not count.
+          # Requests of an environment are ordered by run number: a later request whose check passed
+          # supersedes this one, so an earlier request never deploys after it (a rollback included).
+          # A later one still checking is waited for; one whose check failed or was cancelled does
+          # not count, so a mistyped request never blocks a rollback.
           since=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          later=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?event=workflow_dispatch&branch=main&created=>=$since" \
-            --jq ".workflow_runs[] | select(.run_number > $GITHUB_RUN_NUMBER)
-              | select(.display_title | endswith(\" to $ENVIRONMENT\"))
-              | select(.status != \"completed\" or .conclusion == \"success\") | .html_url")
-          [[ -z $later ]] || {
-            echo "::error::a later Deploy to $ENVIRONMENT supersedes this one: $later"
-            exit 1
-          }
+          for attempt in $(seq 90); do
+            later=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?event=workflow_dispatch&branch=main&created=>=$since" \
+              --jq ".workflow_runs[] | select(.run_number > $GITHUB_RUN_NUMBER)
+                | select(.display_title | endswith(\" to $ENVIRONMENT\")) | \"\(.id) \(.status)\"")
+            waiting=0
+            while read -r id status; do
+              [[ -n $id ]] || continue
+              check=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+                --jq '.jobs[] | select(.name == "Check the release") | "\(.status) \(.conclusion)"')
+              case $check in
+                "completed success")
+                  echo "::error::Deploy run $id, a later request to $ENVIRONMENT, supersedes this one"
+                  exit 1
+                  ;;
+                completed*) ;;
+                "") [[ $status == completed ]] || waiting=1 ;;
+                *) waiting=1 ;;
+              esac
+            done <<<"$later"
+            ((waiting)) || break
+            ((attempt < 90)) || {
+              echo "::error::a later request to $ENVIRONMENT is still checking; run this one again"
+              exit 1
+            }
+            sleep 10
+          done
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
