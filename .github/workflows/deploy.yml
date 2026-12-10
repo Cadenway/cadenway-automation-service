@@ -27,6 +27,14 @@ on:
 # Each job states the permissions it needs.
 permissions: {}
 
+# One run at a time per environment, from the release check to the write, so an earlier request
+# never deploys after a later one (a rollback included). In production, a newer run replaces one
+# still checking or waiting for its approval; in staging, it waits for the running one (GitHub keeps
+# only the newest pending run).
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: ${{ inputs.environment == 'production' }}
+
 jobs:
   check:
     name: Check the release
@@ -35,8 +43,11 @@ jobs:
     permissions:
       contents: read
       packages: read
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Check the version, release and image
+        id: release
         env:
           VERSION: ${{ inputs.version }}
           OWNER: ${{ github.repository_owner }}
@@ -54,10 +65,14 @@ jobs:
             exit 1
           }
           [[ $draft == false ]] || { echo "::error::v$VERSION is a draft release"; exit 1; }
-          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" >/dev/null || {
+          # The commit of the tag, resolved once: both jobs use it, so a tag moved after this check
+          # never brings an unchecked definition.
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha) || {
             echo "::error::tag v$VERSION does not exist"
             exit 1
           }
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::v$VERSION resolves to no commit"; exit 1; }
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
           # The release workflow published this image; this workflow never builds one.
           image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
@@ -68,7 +83,7 @@ jobs:
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ steps.release.outputs.commit }}
           path: service
           persist-credentials: false
       - name: Check the service definition
@@ -130,18 +145,13 @@ jobs:
     timeout-minutes: 10
     # Required reviewers on `production` are the production approval.
     environment: ${{ inputs.environment }}
-    # One deploy at a time per environment. In production, a newer deploy (or rollback) replaces one
-    # still waiting for its approval, so a pending approval never blocks the next one.
-    concurrency:
-      group: deploy-${{ inputs.environment }}
-      cancel-in-progress: ${{ inputs.environment == 'production' }}
     permissions:
       contents: read
     steps:
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ inputs.version }}
+          ref: ${{ needs.check.outputs.commit }}
           path: service
           persist-credentials: false
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
