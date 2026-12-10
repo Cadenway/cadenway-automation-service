@@ -7,10 +7,11 @@ name: Deploy
 # own copy of deploy/compose.yaml (environments/<env>/services/), so a staging deploy never changes
 # what production runs. To roll back, run it again with an older released version.
 #
-# The version must be a published GitHub release whose image is on GHCR; anything else is refused
-# before an approval is asked. Required reviewers on the `production` environment approve each
-# production deploy. The deploy app key is an environment secret of `staging` and `production`,
-# which only `main` may use: a workflow edited on another branch cannot read it.
+# The version must be a published GitHub release whose image is on GHCR and was built from the
+# release's commit; anything else is refused before an approval is asked, and checked again after
+# it. Required reviewers on the `production` environment approve each production deploy. The deploy
+# app key is an environment secret of `staging` and `production`, which only `main` may use: a
+# workflow edited on another branch cannot read it.
 on:
   workflow_dispatch:
     inputs:
@@ -27,13 +28,14 @@ on:
 # Each job states the permissions it needs.
 permissions: {}
 
-# One run at a time per environment, from the release check to the write, so an earlier request
-# never deploys after a later one (a rollback included). In production, a newer run replaces one
-# still checking or waiting for its approval; in staging, it waits for the running one (GitHub keeps
-# only the newest pending run).
+# One run at a time per environment, from the release check to the write, in dispatch order: a run
+# waits for the running one and GitHub keeps only the newest pending run, so an earlier request never
+# deploys after a later one (a rollback included). Nothing is cancelled: a mistyped request cannot
+# cancel a rollback, nor a write in progress. A production run waiting for its approval holds the
+# next one until a reviewer approves or rejects it.
 concurrency:
   group: deploy-${{ inputs.environment }}
-  cancel-in-progress: ${{ inputs.environment == 'production' }}
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -45,6 +47,7 @@ jobs:
       packages: read
     outputs:
       commit: ${{ steps.release.outputs.commit }}
+      digest: ${{ steps.release.outputs.digest }}
     steps:
       - name: Check the version, release and image
         id: release
@@ -55,6 +58,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || {
+            echo "::error::run Deploy from main, not $GITHUB_REF"
+            exit 1
+          }
           [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
             echo "::error::$VERSION is not a version (1.4.0)"
             exit 1
@@ -76,10 +83,19 @@ jobs:
           # The release workflow published this image; this workflow never builds one.
           image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
-          docker buildx imagetools inspect "$image" >/dev/null || {
+          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest) || {
             echo "::error::$image is not published on GHCR"
             exit 1
           }
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$image has no digest"; exit 1; }
+          # The image must be the one the release built from this very commit.
+          docker pull --quiet --platform linux/amd64 "$image@$digest" >/dev/null
+          revision=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image@$digest")
+          [[ $revision == "$commit" ]] || {
+            echo "::error::$image was built from $revision, not from v$VERSION ($commit)"
+            exit 1
+          }
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,7 +163,33 @@ jobs:
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
+      packages: read
     steps:
+      # Checked again after the approval, and on a re-run of this job alone: the release, its tag and
+      # its image must still be exactly what the check job saw.
+      - name: Check that the release has not changed
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          DIGEST: ${{ needs.check.outputs.digest }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::run Deploy from main"; exit 1; }
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::the check job did not pass"
+            exit 1
+          }
+          draft=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [[ $draft == false ]] || { echo "::error::v$VERSION is no longer a published release"; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)
+          [[ $commit == "$COMMIT" ]] || { echo "::error::tag v$VERSION moved since the check"; exit 1; }
+          image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
+          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest == "$DIGEST" ]] || { echo "::error::$image changed since the check"; exit 1; }
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
