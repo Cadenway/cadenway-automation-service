@@ -1,4 +1,6 @@
 name: Deploy
+# The environment in the run name lets a deploy find the later requests for its environment.
+run-name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
 
 # Deploying is a decision, never a side effect of a release: the release workflow only tags and
 # publishes the image. Run this workflow by hand (Actions > Deploy > Run workflow, from main) with a
@@ -27,15 +29,6 @@ on:
 
 # Each job states the permissions it needs.
 permissions: {}
-
-# One run at a time per environment, from the release check to the write, in dispatch order: a run
-# waits for the running one and GitHub keeps only the newest pending run, so an earlier request never
-# deploys after a later one (a rollback included). Nothing is cancelled: a mistyped request cannot
-# cancel a rollback, nor a write in progress. A production run waiting for its approval holds the
-# next one until a reviewer approves or rejects it.
-concurrency:
-  group: deploy-${{ inputs.environment }}
-  cancel-in-progress: false
 
 jobs:
   check:
@@ -161,7 +154,15 @@ jobs:
     timeout-minutes: 10
     # Required reviewers on `production` are the production approval.
     environment: ${{ inputs.environment }}
+    # Only a request that passed its check enters: a mistyped one cannot drop a queued rollback. One
+    # deploy at a time per environment and none is cancelled, so a write in progress always ends;
+    # GitHub keeps only the newest pending one. A production deploy waiting for its approval holds
+    # the next one until a reviewer approves or rejects it.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -172,6 +173,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ needs.check.outputs.commit }}
           DIGEST: ${{ needs.check.outputs.digest }}
+          ENVIRONMENT: ${{ inputs.environment }}
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.event.repository.name }}
           GH_TOKEN: ${{ github.token }}
@@ -190,6 +192,17 @@ jobs:
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
           digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
           [[ $digest == "$DIGEST" ]] || { echo "::error::$image changed since the check"; exit 1; }
+          # A later request for this environment wins, even one still checking: an earlier request
+          # never deploys after it (a rollback included). One whose check failed does not count.
+          since=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          later=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?event=workflow_dispatch&branch=main&created=>=$since" \
+            --jq ".workflow_runs[] | select(.run_number > $GITHUB_RUN_NUMBER)
+              | select(.display_title | endswith(\" to $ENVIRONMENT\"))
+              | select(.status != \"completed\" or .conclusion == \"success\") | .html_url")
+          [[ -z $later ]] || {
+            echo "::error::a later Deploy to $ENVIRONMENT supersedes this one: $later"
+            exit 1
+          }
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
