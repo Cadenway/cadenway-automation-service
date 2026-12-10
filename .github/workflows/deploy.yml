@@ -1,51 +1,76 @@
 name: Deploy
 
-# Writes a released version into cadenway-ops, the desired state the GitOps agent of each host pulls:
-# staging first, then production once a reviewer approves the `production` environment. Each
-# environment gets its own copy of deploy/compose.yaml (environments/<env>/services/), so a staging
-# release never changes what production runs. Nothing reaches a server from here. Called by the
-# release workflow; run it by hand with an older version to roll back.
+# Deploying is a decision, never a side effect of a release: the release workflow only tags and
+# publishes the image. Run this workflow by hand (Actions > Deploy > Run workflow, from main) with a
+# released version and an environment. It writes that version into cadenway-ops, the desired state
+# the GitOps agent of each host pulls; nothing reaches a server from here. Each environment gets its
+# own copy of deploy/compose.yaml (environments/<env>/services/), so a staging deploy never changes
+# what production runs. To roll back, run it again with an older released version.
 #
-# The deploy app key is an environment secret of `staging` and `production`, which only `main` may
-# use: a workflow edited on a pull request branch cannot read it.
+# The version must be a published GitHub release whose image is on GHCR; anything else is refused
+# before an approval is asked. Required reviewers on the `production` environment approve each
+# production deploy. The deploy app key is an environment secret of `staging` and `production`,
+# which only `main` may use: a workflow edited on another branch cannot read it.
 on:
-  workflow_call:
-    inputs:
-      version:
-        description: Version to deploy, without the v (1.4.0).
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       version:
-        description: Version to deploy, without the v (1.4.0); an older one rolls back.
+        description: Released version to deploy, without the v (1.4.0); an older one rolls back.
         required: true
         type: string
+      environment:
+        description: Environment to deploy to.
+        required: true
+        type: choice
+        options: [staging, production]
 
 # Each job states the permissions it needs.
 permissions: {}
 
 jobs:
-  staging:
-    name: Staging
+  check:
+    name: Check the release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: staging
-    # Staging deploys run one after the other, in order.
-    concurrency:
-      group: deploy-staging
-      cancel-in-progress: false
     permissions:
       contents: read
+      packages: read
     steps:
-      - &service-checkout
-        name: Check out the release
+      - name: Check the version, release and image
+        env:
+          VERSION: ${{ inputs.version }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::$VERSION is not a version (1.4.0)"
+            exit 1
+          }
+          # A published release, not a draft: its tag exists.
+          draft=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) || {
+            echo "::error::v$VERSION is not a release of $GITHUB_REPOSITORY"
+            exit 1
+          }
+          [[ $draft == false ]] || { echo "::error::v$VERSION is a draft release"; exit 1; }
+          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" >/dev/null || {
+            echo "::error::tag v$VERSION does not exist"
+            exit 1
+          }
+          # The release workflow published this image; this workflow never builds one.
+          image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
+          docker buildx imagetools inspect "$image" >/dev/null || {
+            echo "::error::$image is not published on GHCR"
+            exit 1
+          }
+      - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ inputs.version }}
           path: service
           persist-credentials: false
-      # Production deploys the same tag: this check covers both jobs.
       - name: Check the service definition
         env:
           VERSION: ${{ inputs.version }}
@@ -53,10 +78,6 @@ jobs:
         # The definition runs as root on the hosts: only the keys a Cadenway service needs pass.
         run: |
           set -euo pipefail
-          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
-            echo "::error::$VERSION is not a version (1.4.0)"
-            exit 1
-          }
           service=${REPOSITORY#cadenway-}
           variable=$(tr '[:lower:]-' '[:upper:]_' <<<"$service")_VERSION
           env GHCR_OWNER=owner DOMAIN=domain.invalid ENVIRONMENT=env PUBLIC_SCHEME=https \
@@ -101,8 +122,29 @@ jobs:
             echo "::error::deploy/compose.yaml uses keys, images, networks or rules a Cadenway service may not"
             exit 1
           }
-      - &app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Required reviewers on `production` are the production approval.
+    environment: ${{ inputs.environment }}
+    # One deploy at a time per environment. In production, a newer deploy (or rollback) replaces one
+    # still waiting for its approval, so a pending approval never blocks the next one.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: ${{ inputs.environment == 'production' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ inputs.version }}
+          path: service
+          persist-credentials: false
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
           client-id: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
@@ -110,20 +152,20 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: cadenway-ops
           permission-contents: write
-      - &ops-checkout
-        name: Check out cadenway-ops
+      - name: Check out cadenway-ops
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/cadenway-ops
           ref: main
           path: ops
           token: ${{ steps.app-token.outputs.token }}
-      - name: Write the staging definition and version
+      - name: Write the definition and version
         env:
-          ENVIRONMENT: staging
+          # The cadenway-ops folder of the environment.
+          ENVIRONMENT: ${{ inputs.environment == 'production' && 'prod' || 'staging' }}
           VERSION: ${{ inputs.version }}
           REPOSITORY: ${{ github.event.repository.name }}
-        run: &write-version |
+        run: |
           set -euo pipefail
           service=${REPOSITORY#cadenway-}
           variable=$(tr '[:lower:]-' '[:upper:]_' <<<"$service")_VERSION
@@ -161,28 +203,3 @@ jobs:
           done
           echo "::error::cadenway-ops main kept moving; deploy $service $VERSION again"
           exit 1
-
-  production:
-    name: Production
-    needs: staging
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    # Required reviewers on this environment are the production approval.
-    environment: production
-    # A newer deploy (release or rollback) replaces one still waiting for its approval, so a pending
-    # approval never blocks the next one.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: true
-    permissions:
-      contents: read
-    steps:
-      - *service-checkout
-      - *app-token
-      - *ops-checkout
-      - name: Write the production definition and version
-        env:
-          ENVIRONMENT: prod
-          VERSION: ${{ inputs.version }}
-          REPOSITORY: ${{ github.event.repository.name }}
-        run: *write-version
