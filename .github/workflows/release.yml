@@ -2,7 +2,8 @@ name: Release
 
 # release-please keeps a release pull request open from the Conventional Commits on main. Merging it
 # tags vX.Y.Z and creates the GitHub release; this workflow then builds and publishes the image to
-# GHCR and hands the version to the deploy workflow (staging, then production after approval).
+# GHCR. A release deploys nothing: deploying, to staging or production, is a manual run of the
+# Deploy workflow on a version already released (see deploy.yml).
 on:
   push:
     branches: [main]
@@ -17,7 +18,6 @@ jobs:
     timeout-minutes: 10
     # The deploy app key is an environment secret that only main may use.
     environment: release
-    # Only this job is serialized: a production deploy waiting for its approval holds nothing here.
     concurrency:
       group: release-please
       cancel-in-progress: false
@@ -63,15 +63,44 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.event.repository.name }}
-        # GHCR names are lowercase.
-        run: echo "name=ghcr.io/${OWNER,,}/${REPOSITORY}" >>"$GITHUB_OUTPUT"
+        # GHCR names are lowercase. The revision is the commit of the tag that was checked out, which
+        # Deploy requires, even when this run was started by a later push to main.
+        run: |
+          echo "name=ghcr.io/${OWNER,,}/${REPOSITORY}" >>"$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      # A published version is never replaced: Deploy pins the digest it checked. A retry of this job
+      # for the same commit finds the image already published and keeps it as it is.
+      - name: Refuse to overwrite a published version
+        id: published
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}:${{ needs.release-please.outputs.version }}
+          REVISION: ${{ steps.image.outputs.revision }}
+        run: |
+          set -euo pipefail
+          # Only a confirmed "not found" means unpublished; any other lookup error stops the push.
+          if ! output=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            grep -qi 'not found' <<<"$output" || {
+              echo "::error::GHCR could not confirm that $IMAGE is unpublished: $output"
+              exit 1
+            }
+            echo "publish=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker pull --quiet --platform linux/amd64 "$IMAGE" >/dev/null
+          published=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")
+          [[ $published == "$REVISION" ]] || {
+            echo "::error::$IMAGE is already published from $published"
+            exit 1
+          }
+          echo "$IMAGE is already published from this commit; keeping it"
+      - if: steps.published.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
@@ -82,20 +111,10 @@ jobs:
           # The tag is the bare version, as versions.env in cadenway-ops holds it (1.4.0).
           tags: |
             ${{ steps.image.outputs.name }}:${{ needs.release-please.outputs.version }}
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+            ${{ steps.image.outputs.name }}:sha-${{ steps.image.outputs.revision }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.release-please.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.image.outputs.revision }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-  deploy:
-    name: Deploy
-    needs: [release-please, image]
-    uses: ./.github/workflows/deploy.yml
-    permissions:
-      contents: read
-    with:
-      version: ${{ needs.release-please.outputs.version }}
-    secrets: inherit

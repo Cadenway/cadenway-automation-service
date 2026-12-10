@@ -103,8 +103,9 @@ Branch from `main` and validate with `git check-ref-format --branch <name>`. Fol
 matching `git-and-commits.md` rule for branch names, Conventional Commits and scoped staging.
 
 Pull requests target `main` and squash-merge after review and green CI. release-please opens
-the release PR. Its merge tags and publishes the GHCR image. [The deploy workflow](.github/workflows/deploy.yml)
-updates cadenway-ops staging, then production after approval.
+the release PR. Its merge tags and publishes the GHCR image. A release deploys nothing:
+run [the deploy workflow](.github/workflows/deploy.yml) by hand with a released version and an
+environment (staging or production, which needs approval); an older version rolls back.
 
 ## Hard limits (never without the user's explicit request in this conversation)
 

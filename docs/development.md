@@ -238,7 +238,7 @@ successfully. If a required dependency is unavailable, state what it prevented y
   agent name as a prefix. Validate with `git check-ref-format --branch <name>`.
 - Commits and PR titles follow Conventional Commits: `type(scope): subject`, English, imperative,
   lowercase subject, no trailing period, at most 100 characters; `!` only for a breaking change.
-- Pull requests target `main` and are squash-merged after review and green CI. release-please opens the release pull request; its merge tags the version, publishes the image to GHCR, and the deploy workflow of this repository (`.github/workflows/deploy.yml`) writes the new version into cadenway-ops (staging, then production after approval).
+- Pull requests target `main` and are squash-merged after review and green CI. release-please opens the release pull request; its merge tags the version and publishes the image to GHCR, and deploys nothing. To deploy, run the deploy workflow of this repository (`.github/workflows/deploy.yml`) by hand with a released version and an environment (staging, or production after approval); it writes that version into cadenway-ops. Run it with an older version to roll back.
 - Stage only the files of your task; preserve other people's changes in the working tree.
 
 Keep credentials, private keys, decrypted environment files and Terraform state out of documentation and logs. Follow the hard limits in [AGENTS.md](../AGENTS.md); setup instructions do not authorize deployments or changes to real infrastructure.

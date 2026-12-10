@@ -1,68 +1,119 @@
 name: Deploy
+run-name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
 
-# Writes a released version into cadenway-ops, the desired state the GitOps agent of each host pulls:
-# staging first, then production once a reviewer approves the `production` environment. Each
-# environment gets its own copy of deploy/compose.yaml (environments/<env>/services/), so a staging
-# release never changes what production runs. Nothing reaches a server from here. Called by the
-# release workflow; run it by hand with an older version to roll back.
+# Deploying is a decision, never a side effect of a release: the release workflow only tags and
+# publishes the image. Run this workflow by hand (Actions > Deploy > Run workflow, from main) with a
+# released version and an environment. It writes that version into cadenway-ops, the desired state
+# the GitOps agent of each host pulls, with the image pinned to the digest it checked; nothing
+# reaches a server from here. Each environment gets its
+# own copy of deploy/compose.yaml (environments/<env>/services/), so a staging deploy never changes
+# what production runs. To roll back, run it again with an older released version.
 #
-# The deploy app key is an environment secret of `staging` and `production`, which only `main` may
-# use: a workflow edited on a pull request branch cannot read it.
+# The version must be a published GitHub release whose image is on GHCR and was built from the
+# release's commit; anything else is refused before an approval is asked, and checked again after
+# it. Required reviewers on the `production` environment approve each production deploy. The deploy
+# app key (CADENWAY_DEPLOY_KEY) is an environment secret of `staging` and `production`, which only
+# `main` may use: a workflow edited on another branch cannot read it.
 on:
-  workflow_call:
-    inputs:
-      version:
-        description: Version to deploy, without the v (1.4.0).
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       version:
-        description: Version to deploy, without the v (1.4.0); an older one rolls back.
+        description: Released version to deploy, without the v (1.4.0); an older one rolls back.
         required: true
         type: string
+      environment:
+        description: Environment to deploy to.
+        required: true
+        type: choice
+        options: [staging, production]
 
 # Each job states the permissions it needs.
 permissions: {}
 
 jobs:
-  staging:
-    name: Staging
+  check:
+    name: Check the release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: staging
-    # Staging deploys run one after the other, in order.
-    concurrency:
-      group: deploy-staging
-      cancel-in-progress: false
     permissions:
       contents: read
+      packages: read
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      digest: ${{ steps.release.outputs.digest }}
     steps:
-      - &service-checkout
-        name: Check out the release
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: v${{ inputs.version }}
-          path: service
-          persist-credentials: false
-      # Production deploys the same tag: this check covers both jobs.
-      - name: Check the service definition
+      - name: Check the version, release and image
+        id: release
         env:
           VERSION: ${{ inputs.version }}
+          OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.event.repository.name }}
-        # The definition runs as root on the hosts: only the keys a Cadenway service needs pass.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || {
+            echo "::error::run Deploy from main, not $GITHUB_REF"
+            exit 1
+          }
           [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
             echo "::error::$VERSION is not a version (1.4.0)"
             exit 1
           }
+          # A published release, not a draft: its tag exists.
+          draft=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) || {
+            echo "::error::v$VERSION is not a release of $GITHUB_REPOSITORY"
+            exit 1
+          }
+          [[ $draft == false ]] || { echo "::error::v$VERSION is a draft release"; exit 1; }
+          # The commit of the tag, resolved once: both jobs use it, so a tag moved after this check
+          # never brings an unchecked definition.
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha) || {
+            echo "::error::tag v$VERSION does not exist"
+            exit 1
+          }
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::v$VERSION resolves to no commit"; exit 1; }
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          # The release workflow published this image; this workflow never builds one.
+          image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
+          # The digest of what the version tag names (an index or a manifest).
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }') || {
+            echo "::error::$image is not published on GHCR"
+            exit 1
+          }
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$image has no digest"; exit 1; }
+          # The image must be the one the release built from this very commit.
+          pinned=ghcr.io/${OWNER,,}/$REPOSITORY@$digest
+          docker pull --quiet --platform linux/amd64 "$pinned" >/dev/null
+          revision=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$pinned")
+          [[ $revision == "$commit" ]] || {
+            echo "::error::$image was built from $revision, not from v$VERSION ($commit)"
+            exit 1
+          }
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Check out the release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.commit }}
+          path: service
+          persist-credentials: false
+      - name: Check the service definition
+        env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ steps.release.outputs.digest }}
+          REPOSITORY: ${{ github.event.repository.name }}
+        # The definition runs as root on the hosts: only the keys a Cadenway service needs pass.
+        run: |
+          set -euo pipefail
           service=${REPOSITORY#cadenway-}
           variable=$(tr '[:lower:]-' '[:upper:]_' <<<"$service")_VERSION
+          # Checked as the hosts will run it: pinned to the digest, as the deploy job writes it.
+          reference="/$REPOSITORY:\${$variable}"
+          sed -i "s|$reference\$|$reference@$DIGEST|" service/deploy/compose.yaml
           env GHCR_OWNER=owner DOMAIN=domain.invalid ENVIRONMENT=env PUBLIC_SCHEME=https \
             "$variable=$VERSION" docker compose -p check -f service/deploy/compose.yaml \
             config --format json >definition.json
-          jq -e --arg service "$service" --arg image "ghcr.io/owner/$REPOSITORY:$VERSION" '
+          jq -e --arg service "$service" --arg image "ghcr.io/owner/$REPOSITORY:$VERSION@$DIGEST" '
             def only($allowed): (keys - $allowed) == [];
             (.services | keys) == [$service]
             and (.services[$service] as $s
@@ -101,29 +152,81 @@ jobs:
             echo "::error::deploy/compose.yaml uses keys, images, networks or rules a Cadenway service may not"
             exit 1
           }
-      - &app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Required reviewers on `production` are the production approval.
+    environment: ${{ inputs.environment }}
+    # No GitHub concurrency group: it keeps only the newest pending run, so a slow older request could
+    # evict a queued rollback. Requests are ordered where they land instead: each write to
+    # cadenway-ops records its run number, starts again from main until its push is the only one, and
+    # never lands over a later run of this service (see the write step).
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # Checked again after the approval, and on a re-run of this job alone: the release, its tag and
+      # its image must still be exactly what the check job saw.
+      - name: Check that the release has not changed
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          DIGEST: ${{ needs.check.outputs.digest }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::run Deploy from main"; exit 1; }
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::the check job did not pass"
+            exit 1
+          }
+          draft=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [[ $draft == false ]] || { echo "::error::v$VERSION is no longer a published release"; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)
+          [[ $commit == "$COMMIT" ]] || { echo "::error::tag v$VERSION moved since the check"; exit 1; }
+          image=ghcr.io/${OWNER,,}/$REPOSITORY:$VERSION
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }')
+          [[ $digest == "$DIGEST" ]] || { echo "::error::$image changed since the check"; exit 1; }
+      - name: Check out the release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          path: service
+          persist-credentials: false
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
           client-id: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CADENWAY_DEPLOY_APP_PRIVATE_KEY }}
+          # A secret name only this workflow reads: release runs started before releases stopped
+          # deploying still name CADENWAY_DEPLOY_APP_PRIVATE_KEY, which `staging` and `production` no
+          # longer hold, so a re-run of their old deploy jobs fails without writing anything.
+          private-key: ${{ secrets.CADENWAY_DEPLOY_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: cadenway-ops
           permission-contents: write
-      - &ops-checkout
-        name: Check out cadenway-ops
+      - name: Check out cadenway-ops
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/cadenway-ops
           ref: main
           path: ops
+          # The whole history: the order of deploys is read from it (Deploy-Run trailers).
+          fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
-      - name: Write the staging definition and version
+      - name: Write the definition and version
         env:
-          ENVIRONMENT: staging
+          DIGEST: ${{ needs.check.outputs.digest }}
+          # The cadenway-ops folder of the environment.
+          ENVIRONMENT: ${{ inputs.environment == 'production' && 'prod' || 'staging' }}
           VERSION: ${{ inputs.version }}
           REPOSITORY: ${{ github.event.repository.name }}
-        run: &write-version |
+        run: |
           set -euo pipefail
           service=${REPOSITORY#cadenway-}
           variable=$(tr '[:lower:]-' '[:upper:]_' <<<"$service")_VERSION
@@ -135,7 +238,19 @@ jobs:
           # services deploying at once touch different lines.
           write() {
             local file=environments/$ENVIRONMENT/versions.env
-            cp ../service/deploy/compose.yaml "environments/$ENVIRONMENT/services/$service.yaml"
+            local definition=environments/$ENVIRONMENT/services/$service.yaml
+            local reference="/$REPOSITORY:\${$variable}"
+            cp ../service/deploy/compose.yaml "$definition"
+            # Hosts pull the image the check verified by its digest; the tag stays for people.
+            grep -qF "$reference" "$definition" || {
+              echo "::error::deploy/compose.yaml has no image $reference"
+              exit 1
+            }
+            sed -i "s|$reference\$|$reference@$DIGEST|" "$definition"
+            if grep -F "$reference" "$definition" | grep -vqF "$reference@$DIGEST"; then
+              echo "::error::an image of deploy/compose.yaml could not be pinned to $DIGEST"
+              exit 1
+            fi
             awk -v name="$variable" -v line="$variable=$VERSION" '
               $0 ~ "^" name "=" { print line; done = 1; next } { print }
               END { if (!done) print line }' "$file" >"$file.next"
@@ -146,13 +261,23 @@ jobs:
           for attempt in 1 2 3 4 5; do
             git fetch --quiet origin main
             git reset --quiet --hard origin/main
-            write
-            if git diff --quiet; then
-              echo "$ENVIRONMENT already runs $service $VERSION"
-              exit 0
+            # Ordered at the write itself: a run never lands over a later run of this service in this
+            # environment (a rollback included), whatever the order of their checks and approvals.
+            latest=$(git log --format=%B |
+              awk -v repository="$REPOSITORY" -v environment="$ENVIRONMENT" '
+                $1 == "Deploy-Run:" && $2 == repository && $3 == environment && !n { n = $4 }
+                END { print n + 0 }')
+            if ((latest > GITHUB_RUN_NUMBER)); then
+              echo "::error::Deploy run $latest of $REPOSITORY already wrote $ENVIRONMENT; this earlier request does not"
+              exit 1
             fi
+            write
+            # Even when the environment already runs this version, the commit records the run, so no
+            # earlier request lands after it.
+            git diff --quiet && echo "$ENVIRONMENT already runs $service $VERSION; recording the run"
             git add -A environments
-            git commit --quiet -m "chore(deploy): $service $VERSION to $ENVIRONMENT"
+            git commit --quiet --allow-empty -m "chore(deploy): $service $VERSION to $ENVIRONMENT" \
+              -m "Deploy-Run: $REPOSITORY $ENVIRONMENT $GITHUB_RUN_NUMBER"
             if git push --quiet origin HEAD:main; then
               exit 0
             fi
@@ -161,28 +286,3 @@ jobs:
           done
           echo "::error::cadenway-ops main kept moving; deploy $service $VERSION again"
           exit 1
-
-  production:
-    name: Production
-    needs: staging
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    # Required reviewers on this environment are the production approval.
-    environment: production
-    # A newer deploy (release or rollback) replaces one still waiting for its approval, so a pending
-    # approval never blocks the next one.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: true
-    permissions:
-      contents: read
-    steps:
-      - *service-checkout
-      - *app-token
-      - *ops-checkout
-      - name: Write the production definition and version
-        env:
-          ENVIRONMENT: prod
-          VERSION: ${{ inputs.version }}
-          REPOSITORY: ${{ github.event.repository.name }}
-        run: *write-version
