@@ -74,9 +74,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # A published version is never replaced by another build: Deploy checks the image it names, and
-      # hosts pull it by that version later. A retry of this job for the same commit may publish again.
+      # A published version is never replaced: Deploy pins the digest it checked. A retry of this job
+      # for the same commit finds the image already published and keeps it as it is.
       - name: Refuse to overwrite a published version
+        id: published
         env:
           IMAGE: ${{ steps.image.outputs.name }}:${{ needs.release-please.outputs.version }}
           REVISION: ${{ steps.image.outputs.revision }}
@@ -88,6 +89,7 @@ jobs:
               echo "::error::GHCR could not confirm that $IMAGE is unpublished: $output"
               exit 1
             }
+            echo "publish=true" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           docker pull --quiet --platform linux/amd64 "$IMAGE" >/dev/null
@@ -96,7 +98,9 @@ jobs:
             echo "::error::$IMAGE is already published from $published"
             exit 1
           }
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+          echo "$IMAGE is already published from this commit; keeping it"
+      - if: steps.published.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
