@@ -216,6 +216,8 @@ jobs:
           repository: ${{ github.repository_owner }}/cadenway-ops
           ref: main
           path: ops
+          # The whole history: the order of deploys is read from it (Deploy-Run trailers).
+          fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
       - name: Write the definition and version
         env:
@@ -261,20 +263,21 @@ jobs:
             git reset --quiet --hard origin/main
             # Ordered at the write itself: a run never lands over a later run of this service in this
             # environment (a rollback included), whatever the order of their checks and approvals.
-            latest=$(git log --format=%B -- "environments/$ENVIRONMENT/versions.env" |
-              awk -v repository="$REPOSITORY" '$1 == "Deploy-Run:" && $2 == repository && !n { n = $3 } END { print n + 0 }')
+            latest=$(git log --format=%B |
+              awk -v repository="$REPOSITORY" -v environment="$ENVIRONMENT" '
+                $1 == "Deploy-Run:" && $2 == repository && $3 == environment && !n { n = $4 }
+                END { print n + 0 }')
             if ((latest > GITHUB_RUN_NUMBER)); then
               echo "::error::Deploy run $latest of $REPOSITORY already wrote $ENVIRONMENT; this earlier request does not"
               exit 1
             fi
             write
-            if git diff --quiet; then
-              echo "$ENVIRONMENT already runs $service $VERSION"
-              exit 0
-            fi
+            # Even when the environment already runs this version, the commit records the run, so no
+            # earlier request lands after it.
+            git diff --quiet && echo "$ENVIRONMENT already runs $service $VERSION; recording the run"
             git add -A environments
-            git commit --quiet -m "chore(deploy): $service $VERSION to $ENVIRONMENT" \
-              -m "Deploy-Run: $REPOSITORY $GITHUB_RUN_NUMBER"
+            git commit --quiet --allow-empty -m "chore(deploy): $service $VERSION to $ENVIRONMENT" \
+              -m "Deploy-Run: $REPOSITORY $ENVIRONMENT $GITHUB_RUN_NUMBER"
             if git push --quiet origin HEAD:main; then
               exit 0
             fi
