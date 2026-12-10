@@ -5,7 +5,8 @@ run-name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
 # Deploying is a decision, never a side effect of a release: the release workflow only tags and
 # publishes the image. Run this workflow by hand (Actions > Deploy > Run workflow, from main) with a
 # released version and an environment. It writes that version into cadenway-ops, the desired state
-# the GitOps agent of each host pulls; nothing reaches a server from here. Each environment gets its
+# the GitOps agent of each host pulls, with the image pinned to the digest it checked; nothing
+# reaches a server from here. Each environment gets its
 # own copy of deploy/compose.yaml (environments/<env>/services/), so a staging deploy never changes
 # what production runs. To roll back, run it again with an older released version.
 #
@@ -244,6 +245,7 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
       - name: Write the definition and version
         env:
+          DIGEST: ${{ needs.check.outputs.digest }}
           # The cadenway-ops folder of the environment.
           ENVIRONMENT: ${{ inputs.environment == 'production' && 'prod' || 'staging' }}
           VERSION: ${{ inputs.version }}
@@ -260,7 +262,19 @@ jobs:
           # services deploying at once touch different lines.
           write() {
             local file=environments/$ENVIRONMENT/versions.env
-            cp ../service/deploy/compose.yaml "environments/$ENVIRONMENT/services/$service.yaml"
+            local definition=environments/$ENVIRONMENT/services/$service.yaml
+            local reference="/$REPOSITORY:\${$variable}"
+            cp ../service/deploy/compose.yaml "$definition"
+            # Hosts pull the image the check verified by its digest; the tag stays for people.
+            grep -qF "$reference" "$definition" || {
+              echo "::error::deploy/compose.yaml has no image $reference"
+              exit 1
+            }
+            sed -i "s|$reference\$|$reference@$DIGEST|" "$definition"
+            if grep -F "$reference" "$definition" | grep -vqF "$reference@$DIGEST"; then
+              echo "::error::an image of deploy/compose.yaml could not be pinned to $DIGEST"
+              exit 1
+            fi
             awk -v name="$variable" -v line="$variable=$VERSION" '
               $0 ~ "^" name "=" { print line; done = 1; next } { print }
               END { if (!done) print line }' "$file" >"$file.next"
